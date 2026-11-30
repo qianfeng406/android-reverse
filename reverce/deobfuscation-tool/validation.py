@@ -280,6 +280,10 @@ def validate(kind, data, binary_id):
         require(isinstance(data.get('function'),str) and isinstance(data.get('rules'),list), 'rules')
         require(isinstance(data.get('strategy','stack_slot_v1'),str), 'strategy')
         require(all(re.fullmatch(r'[0-9a-f]{64}',data.get(k,'')) for k in ('structure_id','plan_id')), 'rule hashes')
+        register_rules = data.get('strategy') == REGISTER_STRATEGY
+        if register_rules:
+            require(data.get('binary_id') == binary_id and data.get('input_hashes') is not None,
+                    'register rule identity')
         if data.get('input_hashes') is not None:
             require(isinstance(data['input_hashes'],dict) and set(data['input_hashes']) == {'instruction_table','static_cfg','structure_candidates','transition_observations'} and all(re.fullmatch(r'[0-9a-f]{64}',x) for x in data['input_hashes'].values()), 'rule input hashes')
         for rule in data['rules']:
@@ -290,15 +294,55 @@ def validate(kind, data, binary_id):
                 require(isinstance(alt,dict) and alt.get('status') in ('observed','static_proven','observed_and_static_proven','unresolved','contradicted') and isinstance(alt.get('observation_ids'),list) and isinstance(alt.get('instruction_refs'),list), 'alternative')
                 if alt.get('route_path') is not None:
                     require(isinstance(alt['route_path'],list) and bool(alt['route_path']) and all(offset(x) for x in alt['route_path']) and alt['route_path'][-1] == alt.get('target_block'), 'alternative route')
+                if register_rules and rule.get('transfer_kind') == 'state_write':
+                    register = rule.get('state_location')
+                    path, route = rule.get('writer_path'), alt.get('route_path')
+                    state = alt.get('state_ast')
+                    require(carrier_register(register) and isinstance(path, list) and len(path) >= 2
+                            and all(offset(node) for node in path) and path[0] == rule['source_block']
+                            and len(path) == len(set(path)) and offset(rule.get('transfer_site'))
+                            and isinstance(route, list) and len(route) >= 2 and route[0] == path[-1]
+                            and alt.get('guard_ast') == {'op': 'const', 'width': 1, 'hex': '0x1'}
+                            and context_value(register, state) and state.get('op') == 'const'
+                            and refs(alt['instruction_refs'])
+                            and all(isinstance(ref, str) for ref in alt['observation_ids'])
+                            and (alt['status'] != 'observed_and_static_proven' or bool(alt['observation_ids'])),
+                            'register transition proof')
+                    facts = alt.get('comparison_facts')
+                    require(isinstance(facts, list) and bool(facts), 'register comparison facts')
+                    steps = {node: (index, successor)
+                             for index, (node, successor) in enumerate(zip(route, route[1:]))}
+                    index = -1
+                    for fact in facts:
+                        require(isinstance(fact, dict) and isinstance(fact.get('block'), str)
+                                and fact['block'] in steps, 'register comparison route block')
+                        step, successor = steps[fact['block']]
+                        values, definitions = fact.get('values'), fact.get('operand_refs')
+                        require(index < step and fact.get('successor') == successor
+                                and offset(fact.get('site')) and offset(fact.get('branch_at'))
+                                and isinstance(fact.get('condition'), str) and fact['condition'].startswith('b.')
+                                and isinstance(fact.get('mnemonic'), str) and type(fact.get('taken')) is bool
+                                and refs(fact.get('operands')) and isinstance(values, dict)
+                                and register in values and all(context_value(name, value)
+                                                               for name, value in values.items())
+                                and isinstance(definitions, dict) and definitions.keys() == values.keys()
+                                and all(refs(items) for items in definitions.values()),
+                                'register comparison fact')
+                        index = step
     elif kind == 'unresolved_rules':
         require(isinstance(data.get('function'),str) and isinstance(data.get('unresolved'),list), 'unresolved')
         require(isinstance(data.get('strategy','stack_slot_v1'),str), 'strategy')
         require(all(re.fullmatch(r'[0-9a-f]{64}',data.get(k,'')) for k in ('structure_id','plan_id')), 'unresolved hashes')
+        if data.get('strategy') == REGISTER_STRATEGY:
+            require(data.get('binary_id') == binary_id and data.get('input_hashes') is not None,
+                    'unresolved register rule identity')
         if data.get('input_hashes') is not None:
             require(isinstance(data['input_hashes'],dict) and set(data['input_hashes']) == {'instruction_table','static_cfg','structure_candidates','transition_observations'} and all(re.fullmatch(r'[0-9a-f]{64}',x) for x in data['input_hashes'].values()), 'unresolved input hashes')
     elif kind == 'patch_plan':
         require(data.get('binary_id') == binary_id and isinstance(data.get('function'),str), 'identity')
-        require(data.get('strategy') == 'arm64_direct_edges_v1' and re.fullmatch(r'[0-9a-f]{64}',data.get('plan_id','')) is not None, 'strategy or plan')
+        register_patch = data.get('strategy') == 'arm64_register_direct_edges_v1'
+        require((register_patch or data.get('strategy') == 'arm64_direct_edges_v1')
+                and re.fullmatch(r'[0-9a-f]{64}',data.get('plan_id','')) is not None, 'strategy or plan')
         hashes=data.get('input_hashes')
         require(isinstance(hashes,dict) and set(hashes) == {'instruction_table','static_cfg','structure_candidates','transition_rules'} and all(re.fullmatch(r'[0-9a-f]{64}',x) for x in hashes.values()), 'input hashes')
         require(isinstance(data.get('entries'),list) and isinstance(data.get('unresolved'),list), 'entries')
@@ -308,8 +352,13 @@ def validate(kind, data, binary_id):
             require(entry['source_block'] not in sources, 'duplicate source'); sources.add(entry['source_block'])
             require(all(offset(x) for x in entry['targets']), 'targets')
             if entry['status'] == 'ready': require(entry['audit'].get('passed') is True and bool(entry['patches']), 'ready audit')
+            if register_patch:
+                require(entry['kind'] in ('entry', 'single') and len(entry['patches']) == 1
+                        and len(entry['targets']) == 1, 'register edge template')
             for patch in entry['patches']:
                 require(isinstance(patch,dict) and offset(patch.get('site')) and patch.get('kind') in ('b','b.cond') and offset(patch.get('target')) and re.fullmatch(r'[0-9a-f]{8}',patch.get('old_bytes','')) is not None and re.fullmatch(r'[0-9a-f]{8}',patch.get('new_bytes','')) is not None, 'patch')
+                if register_patch:
+                    require(patch['kind'] == 'b' and patch['target'] == entry['targets'][0], 'register direct branch')
                 require(patch['site'] not in sites, 'overlapping site'); sites.add(patch['site'])
         cleanup=data.get('cleanup')
         if cleanup is not None:
@@ -317,6 +366,8 @@ def validate(kind, data, binary_id):
             cs={}
             for patch in cleanup['entries']:
                 require(isinstance(patch,dict) and offset(patch.get('site')) and patch.get('kind') in ('nop','invert_cond','trampoline_nop','dead_state_store','dead_register_write') and all(re.fullmatch(r'[0-9a-f]{8}',patch.get(k,'')) for k in ('old_bytes','new_bytes')) and isinstance(patch.get('reason'),str), 'cleanup patch')
+                if register_patch:
+                    require(patch['kind'] != 'dead_state_store', 'register cleanup cannot remove a store')
                 require(patch['site'] not in cs, 'duplicate cleanup site'); cs[patch['site']]=patch
             for patch in cs.values():
                 if patch['kind'] in ('invert_cond','trampoline_nop'):

@@ -121,6 +121,15 @@ class FeedbackBridgeTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'supported binding roles'):
             validate('structure_candidates', broken, self.bid)
 
+    def test_partial_sample_and_unknown_definition_need_different_followup(self):
+        missing = {'source_block': '0x30', 'reason': 'missing_observation'}
+        unknown = {'source_block': '0x20', 'reason': 'unknown_final_register_state:0x20'}
+        self.add_inference([missing, unknown])
+        issue = self.assert_action(4, 'recollect')
+        self.assertEqual((issue['earliest_stage'], issue['sources']), (3, ['0x30']))
+        self.add_inference([unknown])
+        self.assertEqual(self.assert_action(4, 'diagnose')['earliest_stage'], 4)
+
     def test_inference_conflict_requires_retest_and_downstream_reuses_problem(self):
         row = {'source_block': '0x20', 'reason': 'observation_conflict', 'observation_id': 'witness'}
         self.add_inference([row])

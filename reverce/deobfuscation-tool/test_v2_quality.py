@@ -5,7 +5,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from v2_quality import feedback_request, temporary_rules
-from v2_review import dispatch, isolated_options, validate_final
+from probe import digest
+from v2_review import PROMPTS, REVIEW_SCHEMA, dispatch, isolated_options, validate_final
 from v2_stage_policy import decide_issue
 
 
@@ -139,6 +140,33 @@ class ReviewTest(unittest.TestCase):
                 self.assertEqual(exhausted['status'], 'aggregate_token_budget_exhausted')
                 self.assertEqual(model.call_count, 2)
                 self.assertEqual(exhausted['aggregate_tokens']['reserved'], 0)
+
+    def test_promotion_prompt_changes_only_rule_review_identity(self):
+        model = {'provider': 'codex_exec', 'name': 'test', 'reasoning_effort': 'high'}
+        rule_id = 'test_rule'
+        key = 'rule:' + rule_id
+        rules = temporary_rules({'temporary_rules': [{'rule_id': rule_id, 'address_specific': True}]})
+        ruled = dict(self.request, temporary_rules=rules, evidence_refs=['quality:summary', key])
+        bad = dict(self.proposal, promotion=[{'rule_id': rule_id, 'recommendation': 'keep_experimental',
+                                             'evidence_refs': ['quality:summary'], 'missing_regressions': []}])
+
+        def legacy_hash(request):
+            return digest({'task': 'final', 'request': request, 'model': model,
+                           'prompt': PROMPTS['final'], 'response_schema': REVIEW_SCHEMA})
+
+        with tempfile.TemporaryDirectory() as path, patch('v2_review.live_proposal',
+                side_effect=[{'proposal': self.proposal}, {'proposal': bad}]) as live:
+            args = (model, True, None, 1, 1, 20000, 1024)
+            ordinary = dispatch(Path(path), 'final', self.request, *args)
+            self.assertEqual(ordinary['request_hash'], legacy_hash(self.request))
+            enhanced = dispatch(Path(path), 'final', ruled, *args)
+            self.assertNotEqual(enhanced['request_hash'], legacy_hash(ruled))
+            prompt = live.call_args.args[2]
+            self.assertIn('literal prefix rule:', prompt)
+            self.assertIn('passing positive and negative', prompt)
+            self.assertIn('set missing_regressions to []', prompt)
+            self.assertEqual(enhanced['status'], 'model_failed')
+            self.assertIn('promotion must cite the reviewed rule', enhanced['error'])
 
     def test_mcp_disabling_verified_before_live_review(self):
         from subprocess import CompletedProcess

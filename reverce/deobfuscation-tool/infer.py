@@ -2,6 +2,7 @@
 from collections import defaultdict
 import re
 from probe import REGISTER_STRATEGY, digest, selected_candidate
+from infer_register import infer_register
 
 
 def const(n, width=32):
@@ -271,7 +272,7 @@ def infer_stack_slot(instructions, cfg, structure, observations, binary_id):
     return ({**metadata,'rules':result}, {**metadata,'unresolved':failures})
 
 
-INFERENCE_STRATEGIES = {'stack_slot_v1': infer_stack_slot}
+INFERENCE_STRATEGIES = {'stack_slot_v1': infer_stack_slot, REGISTER_STRATEGY: infer_register}
 
 
 def inference_capability_gap(structure, strategy):
@@ -290,7 +291,7 @@ class InferenceCapabilityGap(ValueError):
         super().__init__('D4 requires a transition-rule inferencer for strategy ' + gap['strategy'])
 
 
-def infer_rules(instructions, cfg, structure, observations, binary_id):
+def infer_rules(instructions, cfg, structure, observations, binary_id, *, register_paths=None):
     strategy = observations.get('strategy','stack_slot_v1')
     if strategy not in INFERENCE_STRATEGIES:
         if strategy == REGISTER_STRATEGY:
@@ -299,4 +300,5 @@ def infer_rules(instructions, cfg, structure, observations, binary_id):
                     'plan_id':observations.get('plan_id'),'binary_id':binary_id,'strategy':strategy}
         return ({**metadata,'rules':[]},
                 {**metadata,'unresolved':[{'reason':'unsupported_inference_strategy','strategy':strategy}]})
-    return INFERENCE_STRATEGIES[strategy](instructions,cfg,structure,observations,binary_id)
+    options = {'register_paths': register_paths} if strategy == REGISTER_STRATEGY else {}
+    return INFERENCE_STRATEGIES[strategy](instructions,cfg,structure,observations,binary_id,**options)

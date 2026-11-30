@@ -176,7 +176,7 @@ def compare_result(spec, values):
             'gt': not zero and negative == overflow, 'le': zero or negative != overflow}.get(spec['condition'][2:])
 
 
-def normalize_register_invocation(key, events, plan, candidate, cfg, missing, valid_value):
+def normalize_register_invocation(key, events, plan, candidate, cfg, missing, valid_value, *, register_paths=None):
     """Pair actual samples with contiguous static visits inside one invocation."""
     blocks = {block['start']: block for block in cfg['blocks']}
     starts = list(blocks)
@@ -410,7 +410,10 @@ def normalize_register_invocation(key, events, plan, candidate, cfg, missing, va
         origin_info = {'source_block': source, 'source_ordinal': ordinal, 'block_event_ref': ref(origin)}
         if ordinal != captured_ordinal:
             origin_info['capture_source_ordinal'] = captured_ordinal
-        records.append({'id': '%s/%s/%s/%s/%s' % (*key, source, ordinal),
+        record_id = '%s/%s/%s/%s/%s' % (*key, source, ordinal)
+        if register_paths is not None and not quality and not ambiguous:
+            register_paths[record_id] = [step['owner'] for step in reached] + [target]
+        records.append({'id': record_id,
                         'origin': origin_info,
                         'decision': None,
                         'transfer': {'kind': 'state_write', 'site': source_spec['transfer_site'], 'phase': 'after',

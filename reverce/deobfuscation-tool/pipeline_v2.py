@@ -21,6 +21,7 @@ from v2_quality import file_hash, read_json, write_report
 
 ROOT = Path(__file__).resolve().parent
 REGISTER_NORMALIZATION_VERSION = 2
+REGISTER_INFERENCE_VERSION = 1
 
 
 class Pending(Exception):
@@ -80,6 +81,13 @@ class Attempt:
             start, end = extent
             spec['function_rva'] = hex(start)
             spec['function_size'] = end - start
+        if 'buffer_path_check' in spec:
+            from buffer_path_check import buffer_size
+            buffer_size(spec['buffer_path_check'])
+            if spec.get('fixture_path_check'):
+                raise ValueError('fixture_path_check and buffer_path_check are mutually exclusive')
+            if 'function_rva' not in spec:
+                raise ValueError('buffer_path_check requires a static function RVA and size')
         self.spec = spec
         self.bid = file_hash(spec['binary'])
         self.plan = self.out/'compiled_probe_plan.json'
@@ -342,7 +350,10 @@ class Attempt:
         if gap:
             self.gate(4)
             raise InferenceCapabilityGap(gap)
-        self.phase(4,file_hash(self.out/'transition_observations.json'),
+        rule_inputs = file_hash(self.out/'transition_observations.json')
+        if plan.get('strategy') == REGISTER_STRATEGY:
+            rule_inputs = digest([rule_inputs, REGISTER_INFERENCE_VERSION])
+        self.phase(4,rule_inputs,
                    ['transition_rules.json','unresolved_rules.json'],lambda:self.cli('infer'))
         self.cli('stage','--from-stage',4)
         revisions = self.state.get('recollections',[])
@@ -358,7 +369,7 @@ class Attempt:
         self.cli('stage','--from-stage',5)
         self.check_issue(5)
         outputs = ['verification_report.json','repaired.so','effective_runner.json','quality_targets.json']
-        if s.get('fixture_path_check'):
+        if s.get('fixture_path_check') or 'buffer_path_check' in s:
             outputs.append('v2_path_check.json')
         previous = self.state.get('next_action',{})
         if ('6' in self.state['stages'] and previous.get('stage') == 6
@@ -463,6 +474,15 @@ class Attempt:
             anchors = [r['source_block'] for r in self.artifact('transition_rules')['rules']]
             compare(s['binary'],self.patched,s['function'],inputs,anchors,self.out/'v2_path_check.json')
             targets['require_path_check'] = True
+        elif 'buffer_path_check' in s:
+            from buffer_path_check import buffer_size, compare
+            table = self.artifact('instruction_table')
+            verification = self.artifact('verification_report')
+            size = buffer_size(s['buffer_path_check'])
+            compare(s['binary'],self.patched,s['function'],table['function_range'],size,inputs,
+                    verification,self.out/'v2_path_check.json')
+            targets['require_path_check'] = True
+            targets['required_path_check_method'] = 'unicorn_memory_access_sequence'
         write_report(self.out/'quality_targets.json',targets)
 
 

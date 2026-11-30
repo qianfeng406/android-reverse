@@ -14,13 +14,18 @@ from v2_quality import file_hash, read_json
 STAGES = {'instruction_table': 0, 'static_cfg': 0, 'structure_candidates': 2,
           'probe_plan': 2, 'compiled_probe_plan': 3, 'transition_observations': 3,
           'transition_rules': 4, 'unresolved_rules': 4, 'patch_plan': 5, 'verification_report': 6}
-PAIR_ERRORS = {'incomplete_observation', 'observation_transfer_mismatch', 'unverified_observation_guard'}
+PAIR_ERRORS = {'incomplete_observation', 'observation_transfer_mismatch', 'unverified_observation_guard',
+               'unverified_observation_path'}
 CONTRADICTIONS = {'observation_conflict', 'dispatcher_read_mismatch'}
 DEFINITION_ERRORS = {'missing_flags', 'unsupported_condition', 'movk_unknown_input',
                      'unsupported_load', 'unsupported_store', 'unsupported_instruction',
-                     'dispatcher_unknown_condition', 'unsupported_guard_expression', 'nonconstant_state'}
+                     'dispatcher_unknown_condition', 'unsupported_guard_expression', 'nonconstant_state',
+                     'unknown_final_register_state', 'unknown_dispatcher_compare_operand',
+                     'unsupported_dispatcher_instruction'}
 INDEPENDENT_EFFECTS = {'unknown_live_in_effect', 'unknown_dispatch_memory', 'unknown_memory_access',
-                       'unsafe_dispatch_instruction', 'unknown_successor_effect'}
+                       'unsafe_dispatch_instruction', 'unknown_successor_effect',
+                       'unknown_register_live_in_effect', 'unknown_register_live_in_successor',
+                       'unsafe_register_dispatch_instruction'}
 
 
 class StageArtifactError(ValueError):
@@ -316,6 +321,10 @@ def issue_for(out, stage):
             return make('upstream_probe_gap', evidence, earliest=3, sources=sources,
                         upstream=probe_issue['evidence_version'] if probe_issue else
                         digest({'binary_id': bid, 'stage': 3, 'plan_id': compiled['plan_id']}))
+        absent = source_rows([row for row in rows if row['reason'] == 'missing_observation'])
+        if absent:
+            return make('incomplete_rule_observations', evidence, earliest=3,
+                        quality='wrong_sample_phase', sources=absent)
         if reasons & PAIR_ERRORS or not complete_records(observed):
             return make('incomplete_rule_observations', evidence, earliest=3, quality='lost_events', sources=sources)
         if reasons & CONTRADICTIONS:

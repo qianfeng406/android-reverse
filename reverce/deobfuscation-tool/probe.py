@@ -126,7 +126,7 @@ def valid_value(v):
     h=v.get('hex')
     return isinstance(h,str) and bool(re.fullmatch(r'0x[0-9a-fA-F]{%d}' % (v['width']//4),h))
 
-def normalize_probe_capture(path,binary_id,plan,structure,cfg,*,max_bytes=64*1024*1024):
+def normalize_probe_capture(path,binary_id,plan,structure,cfg,*,max_bytes=64*1024*1024,register_paths=None):
     capture_path=Path(path); source_hash=hashlib.sha256()
     groups={}; unpaired=[]; diagnostics=[]; records=[]; router_observations=[]
     if plan.get('binary_id') != binary_id: raise ValueError('plan binary_id mismatch')
@@ -178,7 +178,8 @@ def normalize_probe_capture(path,binary_id,plan,structure,cfg,*,max_bytes=64*102
             if invalid_boundary: missing.append('invalid_invocation_boundary')
             if errors: missing.append('capture_error')
             if losses: missing.append('capture_truncated')
-            results = normalize_register_invocation(key, es, plan, c, cfg, missing, valid_value)
+            results = normalize_register_invocation(key, es, plan, c, cfg, missing, valid_value,
+                                                    register_paths=register_paths)
             for items, group in zip((records, router_observations, unpaired), results):
                 items.extend(group)
             continue
@@ -263,3 +264,20 @@ def normalize_probe_capture(path,binary_id,plan,structure,cfg,*,max_bytes=64*102
             'capture_source':{'path':str(capture_path),'sha256':source_hash.hexdigest()},
             'records':records,'router_observations':router_observations,'unpaired_events':unpaired,
             'diagnostics':diagnostics,'plan_unsupported':plan['unsupported']}
+
+
+def verify_probe_handoff(plan, observed, structure, cfg, binary_id, *, register_paths=None):
+    if any(plan[key] != observed[key] for key in ('plan_id', 'structure_id', 'function')):
+        raise ValueError('D3 plan/observation mismatch')
+    strategy = plan.get('strategy', 'stack_slot_v1')
+    if strategy != observed.get('strategy', 'stack_slot_v1'):
+        raise ValueError('D3 strategy mismatch')
+    if plan['structure_id'] != selected_structure_id(structure, binary_id):
+        raise ValueError('D3 plan/current D2 structure mismatch')
+    if strategy == REGISTER_STRATEGY:
+        if plan['cfg_id'] != digest(cfg):
+            raise ValueError('D3 register plan/CFG mismatch')
+        replayed = normalize_probe_capture(observed['capture_source']['path'], binary_id, plan,
+                                          structure, cfg, register_paths=register_paths)
+        if replayed != observed:
+            raise ValueError('D3 register observations differ from the recorded capture')

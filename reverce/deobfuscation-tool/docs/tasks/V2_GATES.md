@@ -32,6 +32,8 @@ python v2_quality.py final --output work/current --saved work/current/saved-revi
 
 D6 运行器配置可选填 `observable_fields`，声明待比较的顶层 JSON 字段。每次运行继续输出 `RESULT: N`，并另占一行输出 `OBSERVABLES: {"field": value}`。仅比较声明字段，JSON 对象属性顺序不影响比较。重复记录、无效 JSON 或字段缺失会使对应测量状态成为未知，且无法通过差分。报告逐字段保留已测值和差异。没有声明字段时，原有运行器输出契约及验收产物保持兼容。
 
+若业务结果写入缓冲区，可在 D7 目标中填写 `required_observable_fields`，确保 runner 覆盖所需字段。D6 的可选 `buffer_path_check` 适用于范围明确的独立 ARM64 叶函数，给出每次输出内存访问的摘要。流水线将方法锁定为 `unicorn_memory_access_sequence`，D7 核对样本、补丁计划、访问摘要、输出和必测输入覆盖。使用示例见[寄存器样本的 D5–D7](../USAGE.md#寄存器样本的-d5d7)。
+
 ## 验收
 
 用合成问题覆盖身份失败、低成本脚本恢复、上游重复、同版本重复诊断与额度耗尽。用已有 demo 复核阶段哈希、差分、清理指标和候选身份。终审覆盖正确重放、证据引用不符、需要重跑、服务不可用、行为未执行及副本变化。检查报告中的预算和实际发起次数。

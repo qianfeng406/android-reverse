@@ -7,11 +7,36 @@ NOP='1f2003d5'
 ALL={'x'+str(i) for i in range(31)} | {'nzcv','sp'}
 PURE={'mov','movk','csel','mvn','and','lsr','mul'}
 KNOWN=PURE | {'add','sub','subs','cmp','tst','eor','asr','ldr','ldur','str','stur','b','ret','nop'}
+REGISTER_KNOWN = KNOWN | {'ldrb', 'ldurb', 'strb', 'sturb', 'cbz', 'cbnz', 'tbz', 'tbnz'}
+REGISTER_RETURN_LIVE = {'x0', 'x1', 'sp'} | {'x'+str(i) for i in range(18,31)}
 
 def reg(x):
-    return 'x'+x[1:] if re.fullmatch(r'[wx]\d+',x) else x
+    return 'x'+x[1:] if re.fullmatch(r'[wx]\d+',x) else 'sp' if x == 'wsp' else x
 
-def analyze(items, state):
+def register_effects(d):
+    """Return conservative GPR/flag access for the supported register path."""
+    op = d.mnemonic
+    if op not in REGISTER_KNOWN and not op.startswith('b.'):
+        return None
+    rr, ww = d.regs_access()
+    reads = {reg(d.reg_name(x)) for x in rr}
+    writes = {reg(d.reg_name(x)) for x in ww}
+    if op in ('cmp', 'tst'):
+        # Capstone can report the first operand of a compare alias as a write.
+        reads.update(re.findall(r'\b(?:[wx]\d+|wsp|sp)\b', d.op_str))
+        return {reg(name) for name in reads}, {'nzcv'}
+    if op == 'movk':
+        reads.add(reg(d.op_str.split(',')[0]))
+    if op == 'csel' or op.startswith('b.'):
+        reads.add('nzcv')
+    if op == 'subs':
+        writes.add('nzcv')
+    if op == 'ret':
+        reads.update(REGISTER_RETURN_LIVE)
+    return reads, writes
+
+
+def analyze(items, state, *, register=False):
     """Return justified candidates and skipped candidate explanations, on edge CFG."""
     eng=Cs(CS_ARCH_ARM64,CS_MODE_ARM); eng.detail=True
     ds={int(i['module_offset'],16):next(eng.disasm(bytes.fromhex(i['bytes']),int(i['module_offset'],16))) for i in items}
@@ -59,7 +84,7 @@ def analyze(items, state):
             if a in liveaddrs and op in ('str','stur') and off==slot and w==width: store_sites.append(a)
         removed.update(store_sites)
     except (ValueError,AttributeError) as exc:
-        if slot is None: unresolved.append({'reason':str(exc)})
+        if slot is None and not register: unresolved.append({'reason':str(exc)})
         for a in sorted(liveaddrs):
             d=ds[a]
             if d.mnemonic in ('str','stur') and slot is not None and '[' in d.op_str and slot == int((re.search(r'#(0x[0-9a-f]+|[0-9]+)',d.op_str) or [None,'0'])[1],0):
@@ -75,6 +100,8 @@ def analyze(items, state):
                 d=ds[a]; out=set().union(*(livein.get(x,ALL) for x in succ[a])) if succ[a] else ({'x0'} | {'x'+str(i) for i in range(19,31)})
                 if bad: out |= ALL
                 if a in removed: r=w=set()
+                elif register:
+                    r, w = register_effects(d) or (ALL, set())
                 elif d.mnemonic not in KNOWN and not d.mnemonic.startswith('b.'): r=ALL; w=set()
                 else:
                     rr,ww=d.regs_access(); r={reg(d.reg_name(x)) for x in rr}; w={reg(d.reg_name(x)) for x in ww}

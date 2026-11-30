@@ -61,6 +61,19 @@ PROMPTS = {
     ),
 }
 
+TEMPORARY_RULE_INSTRUCTIONS = (
+    'For promotion, return exactly one row for every supplied temporary rule. Copy its rule_id verbatim. '
+    'Each row must include that rule\'s exact evidence reference, formed by the literal prefix rule: '
+    'followed immediately by its exact rule_id. Copy the resulting key from the supplied evidence_refs '
+    'into that row\'s evidence_refs. Each evidence_refs list must contain one to twelve supplied keys. '
+    'Address-specific rules must use keep_experimental. Use eligible only when regressions_complete is true '
+    'and the row cites the supplied, passing positive and negative regression evidence_ref keys across '
+    'at least two distinct samples. Copy these regression keys verbatim into the same evidence_refs list '
+    'alongside the exact rule key. For eligible, set missing_regressions to []. For add_regressions, '
+    'include one or more concrete missing regression descriptions in missing_regressions. Each '
+    'missing_regressions list may contain at most twelve nonempty strings.'
+)
+
 
 def validate_final(request, proposal):
     if (not isinstance(proposal, dict) or set(proposal) != set(REVIEW_SCHEMA['required'])
@@ -235,7 +248,10 @@ def dispatch(out, kind, request, model, model_enabled, saved, timeout, max_calls
              token_limit, output_reserve, max_model_tokens=120000, provider_overhead_reserve=24000):
     schema, validate = ((REVIEW_SCHEMA, validate_final) if kind == 'final' else
                         (DIAGNOSTIC_SCHEMA, validate_feedback))
-    prompt = PROMPTS[kind] + '\n' + compact(request)
+    instructions = PROMPTS[kind]
+    if kind == 'final' and request.get('temporary_rules'):
+        instructions += '\n' + TEMPORARY_RULE_INSTRUCTIONS
+    prompt = instructions + '\n' + compact(request)
     # One ASCII byte per token is a conservative preflight estimate of visible input.
     prompt_bytes = len(prompt.encode('utf-8'))
     schema_bytes = len(compact(schema).encode('utf-8'))
@@ -246,7 +262,7 @@ def dispatch(out, kind, request, model, model_enabled, saved, timeout, max_calls
     token_reservation = estimate + provider_overhead_reserve
     profile = {key: model.get(key) for key in ('provider', 'name', 'reasoning_effort')}
     identity = digest({'task': kind, 'request': request, 'model': profile,
-                       'prompt': PROMPTS[kind], 'response_schema': schema})
+                       'prompt': instructions, 'response_schema': schema})
     details = dict(request=request, request_hash=identity, model_config=profile,
                    prompt_bytes=prompt_bytes, schema_bytes=schema_bytes,
                    estimated_token_reservation=estimate, token_limit=token_limit,

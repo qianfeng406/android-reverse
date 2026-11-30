@@ -110,7 +110,7 @@ python -m unittest discover -s deobfuscation-tool -p 'test_*.py' -v
 
 在 `structure_candidates.json` 中先看 `selected_candidate`，再看 `d2_composition.bindings` 的入口、载体和 A–F 角色。六个角色依次对应区域、载体、来源写入、路由消费、执行佐证和反例检查。同一寄存器可能先保存业务数据、再保存状态，使用 `writer_points` 中的写入位置与 `comparison_points` 中的消费位置区分。图中的相邻观察事件只代表执行顺序，实际跳转仍须核对静态 CFG。
 
-在 V2 流水线上，`--use-model` 允许对有证据的未解释路由或会改变采点的歧义进行诊断。核对 `v2_issue_feedback.json` 的 `root_cause`、`action`、`model.status` 和在线调用数。D2 接受候选后，D3 可编译栈槽或寄存器探针。栈槽比较链已有 D4 推导器，寄存器比较链当前可交付逐次 D3 观测。
+在 V2 流水线上，`--use-model` 允许对有证据的未解释路由或会改变采点的歧义进行诊断。核对 `v2_issue_feedback.json` 的 `root_cause`、`action`、`model.status` 和在线调用数。D2 接受候选后，D3 根据载体编译探针，D4 为栈槽或寄存器选择对应的静态推导策略。寄存器首版支持每个写入来源都能确定唯一常量和直接比较路径的情形。
 
 可选运行 `python deobfuscation-tool/cli.py discover --output deobfuscation-tool/work/lesson --use-model`，使用本机 Codex CLI 按 `config/default.toml` 发起独立的只读结构提案；长任务可追加 `--model-timeout 240`。提案经引用和函数范围校验后保存为 `model_proposal.json`。模型可在 `checks_requested` 中列出 `rule:<规则名>` 来选择可选规则；图、复现与状态证据所需的五条核心规则始终执行，最终产物记录实际规则。模型不能直接修改 CFG 或探针地址；不加开关时完全离线运行。Codex 退出、超时或输出不合格式会明确失败。在线调用需要本机 CLI 可用及其登录状态；回归测试使用模拟子进程，不依赖实时模型输出。
 
@@ -158,13 +158,35 @@ python deobfuscation-tool/cli.py stage --output deobfuscation-tool/work/lesson -
 | 策略 | D3 在哪里采值 | 下一步 |
 | --- | --- | --- |
 | `stack_slot_v1` | `SP/X29` 栈槽的 `STR/STUR` 写与 `LDR/LDUR` 读 | D4 推导条件、分发路径和目标，再交 D5 核查副作用 |
-| `register_v1` | 到达分发器的最后一次寄存器定义执行后采值，每条选中比较执行前采寄存器操作数 | 检查 `transition_observations.json`。入口漏采由 D3 指出来源。证据齐全后，V2 在 D4 报告 `inference_capability_missing` |
+| `register_v1` | 到达分发器的最后一次寄存器定义执行后采值，每条选中比较执行前采寄存器操作数 | D4 核对原始采集、静态状态写入和逐块路由。检查 `transition_rules.json` 的 `writer_path`、`comparison_facts`（位于 alternative 内）及 `route_path`，再由 D5 审计可改写的边 |
 
 查看一条寄存器观测时，从 `origin.source_block` 开始，依次看 `transfer.site/value`、`route.dispatch_reads` 和 `route.eventual_target`。最后一项可能是跳板。日志保留了落点对应的块事件，可返回原始采集逐条核对。查询单个来源时，在上面的 `host_probe.py` 命令追加 `--structure <structure_candidates.json> --window-source <来源块RVA>`，并使用新运行标识和输出路径。覆盖范围与实际样例见[寄存器状态采集](D3_REGISTER_ACCEPTANCE.md)。
 
 若反馈为 `entry_write_unobserved`，先检查首个模块块事件是否已越过入口写指令。自有测试 runner 可导出一个单次调用目标的包装函数，在 `host_probe.py` 命令上加 `--runner-wrapper-symbol <包装函数导出名>`。保留目标库、目标符号或 RVA 及原计划。包装函数须在主程序中导出、在同一线程用 `BL/BLR` 调用目标一次、传入同一首个 32 位整数参数并原样返回其 32 位结果。将直接调用放在可测的包装函数序言之后。入口探针此时挂在包装函数上，原目标第一条指令也能采样。原始 `enter.runner_wrapper` 记录实际模块和导出名。调用次数、控制流或参数/返回值不符时，该次记录会被标记为截断。
 
 计划中的 `unsupported` 列出无法采样的来源。D4 栈槽规则中的 `route_path` 供 D5 审计将跳过的指令。`static_proven` 表示在支持的指令语义与 D2 候选区域内完成了静态推导，`observed_and_static_proven` 还表示本轮观测与之吻合。
+
+### 寄存器样本的 D5–D7
+
+已备好原 ELF、静态列表、D1、同一计划的 D3 原始文件及行为 runner 后，从工具目录执行以下命令。保留 D3 原文件，D4 会核验哈希并重放事件。
+
+```powershell
+python pipeline_v2.py experiment.json --output work/register-case --d3 captures/full.jsonl --verify-shard --use-model
+python cli.py stage --from-stage 7 --output work/register-case
+```
+
+当目标是显式 RVA 和长度界定的独立叶函数，且 ABI 为 `void f(uint32_t, uint8_t *out)` 时，可附加下面的实验配置。D6 对声明的缓冲区逐次核对访问顺序、偏移、宽度和值，检查栈与保留寄存器，并将报告交给 D7。真实设备 runner 仍需输出 `OBSERVABLES` 中的 `output`。整数返回函数可使用常规 `RESULT` 差分。该缓冲区验证器的范围、补丁样例和适用边界见[寄存器比较链验收](REGISTER_REPAIR.md)。
+
+```json
+{
+  "buffer_path_check": {"size": 4},
+  "quality_targets": {
+    "runner_profile": "device",
+    "required_observable_fields": ["output"],
+    "require_path_check": true
+  }
+}
+```
 
 需要模型辅助审查时，指定一条已生成规则：
 

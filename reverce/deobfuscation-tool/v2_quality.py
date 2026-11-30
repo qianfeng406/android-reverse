@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import sys
 import tempfile
 from collections import Counter
@@ -28,6 +29,7 @@ STAGE_ARTIFACTS = (
 METRICS = ('reachable_blocks', 'reachable_non_nop_instructions',
            'reachable_state_slot_reads', 'reachable_state_slot_writes')
 QUALITY_LIMITS = {'max_' + key for key in METRICS}
+PATH_CHECK_METHODS = ('unicorn_fixture_origin_sequence', 'unicorn_memory_access_sequence')
 
 
 def read_json(path):
@@ -93,6 +95,23 @@ def temporary_rules(targets):
     return list(result.values())
 
 
+def memory_case_matches(case):
+    if (not isinstance(case, dict) or type(case.get('input')) is not int
+            or not -(1 << 31) <= case['input'] < (1 << 32)):
+        return False
+    trace = case.get('original_memory_sha256')
+    accesses = case.get('original_accesses')
+    output = case.get('original_output')
+    return (isinstance(trace, str) and re.fullmatch(r'[0-9a-f]{64}', trace) is not None
+            and trace == case.get('patched_memory_sha256')
+            and type(accesses) is int and accesses > 0
+            and type(case.get('patched_accesses')) is int and accesses == case['patched_accesses']
+            and isinstance(output, str) and re.fullmatch(r'(?:[0-9a-f]{2})+', output) is not None
+            and output == case.get('patched_output')
+            and 'original_error' not in case and 'patched_error' not in case
+            and 'first_difference' in case and case['first_difference'] is None)
+
+
 def build_quality(out, patched_binary=None, targets=None):
     targets = targets or {}
     for key in set(targets) & QUALITY_LIMITS:
@@ -101,10 +120,15 @@ def build_quality(out, patched_binary=None, targets=None):
     required_inputs = targets.get('required_inputs', [])
     if not isinstance(required_inputs, list) or any(type(x) is not int for x in required_inputs):
         raise ValueError('required_inputs must be a list of integers')
+    required_fields = observable_fields({'observable_fields': targets.get('required_observable_fields', [])})
+    required_method = targets.get('required_path_check_method')
+    if required_method is not None and required_method not in PATH_CHECK_METHODS:
+        raise ValueError('unknown required_path_check_method')
     required_runner = targets.get('runner_profile')
     if required_runner not in (None, 'device', 'emulator'):
         raise ValueError('runner_profile must be device or emulator')
-    allowed = QUALITY_LIMITS | {'required_inputs', 'runner_profile', 'temporary_rules', 'require_path_check'}
+    allowed = QUALITY_LIMITS | {'required_inputs', 'required_observable_fields', 'runner_profile',
+                                'temporary_rules', 'require_path_check', 'required_path_check_method'}
     if set(targets) - allowed or type(targets.get('require_path_check', False)) is not bool:
         raise ValueError('unknown or invalid quality target')
     rules_for_review = temporary_rules(targets)
@@ -185,6 +209,8 @@ def build_quality(out, patched_binary=None, targets=None):
     except ValueError as exc:
         fields = []
         check(False, 6, 'observable_configuration_invalid', detail=str(exc))
+    missing_fields = [field for field in required_fields if field not in fields]
+    check(not missing_fields, 6, 'required_observable_fields_missing', fields=missing_fields)
     cases = behavior.get('cases', [])
     if not isinstance(cases, list):
         cases = []
@@ -272,6 +298,10 @@ def build_quality(out, patched_binary=None, targets=None):
                   and bool(path_cases) and all(isinstance(case, dict) and case.get('match') is True for case in path_cases),
                   6, 'supplemental_path_check_incomplete')
             method = path_data.get('method')
+            if targets.get('require_path_check'):
+                check(method in PATH_CHECK_METHODS, 6, 'supplemental_path_check_method_unknown')
+            check(required_method is None or method == required_method, 6,
+                  'supplemental_path_check_method_mismatch', required=required_method, actual=method)
             if method == 'unicorn_fixture_origin_sequence' and isinstance(path_cases, list):
                 check(all(isinstance(case, dict)
                           and isinstance(case.get('original_path_sha256'), str)
@@ -283,7 +313,19 @@ def build_quality(out, patched_binary=None, targets=None):
                           and case['original_result'] == case.get('patched_result')
                           and case.get('first_difference') is None
                           for case in path_cases), 6, 'supplemental_path_check_difference')
-            path_profile = 'emulator' if method == 'unicorn_fixture_origin_sequence' else 'unspecified'
+            if method == 'unicorn_memory_access_sequence':
+                check(path_data.get('function') == function and path_data.get('plan_hash') == hashes['patch_plan'],
+                      6, 'supplemental_path_check_binding_missing')
+                check(path_data.get('profile') == 'emulator', 6, 'supplemental_path_check_profile_mismatch')
+                if isinstance(path_cases, list):
+                    matching = [case for case in path_cases if memory_case_matches(case) and case.get('match') is True]
+                    check(len(matching) == len(path_cases), 6, 'supplemental_path_check_difference')
+                    supported = {case['input'] for case in matching}
+                    check(len({value & 0xffffffff for value in supported}) == len(matching),
+                          6, 'supplemental_path_check_duplicate_inputs')
+                    missing = [value for value in required_inputs if value not in supported]
+                    check(not missing, 6, 'supplemental_path_check_inputs_missing', inputs=missing)
+            path_profile = 'emulator' if method in PATH_CHECK_METHODS else 'unspecified'
             hashes['v2_path_check'] = digest(path_data)
             quality['supplemental_path_check'] = {
                 'status': path_data.get('status'), 'method': method,
@@ -292,7 +334,7 @@ def build_quality(out, patched_binary=None, targets=None):
                 'sample': path_cases[:4] if isinstance(path_cases, list) else []}
         except (ValueError, OSError) as exc:
             check(False, 6, 'supplemental_path_check_invalid', detail=str(exc))
-    elif targets.get('require_path_check'):
+    elif targets.get('require_path_check') or required_method is not None:
         check(False, 6, 'supplemental_path_check_missing')
     report['quality'] = quality
     if issues:
@@ -303,8 +345,13 @@ def build_quality(out, patched_binary=None, targets=None):
     evidence.update({'cleanup:unresolved_summary': quality['cleanup_unresolved_counts'],
                      'behavior:summary': {'profile': profile, 'cases': len(cases), 'matches': len(matched)}})
     for index, case in enumerate(matched[:12]):
-        evidence['behavior:case:%d' % index] = {'input': case.get('input'),
-                                                'output': case['original']['return_value']}
+        output = case['original']['return_value']
+        sample = {'input': case.get('input'), 'output': output}
+        if fields:
+            sample = {'input': case.get('input'), 'runner_result': output,
+                      'observables': {field: case['observable_comparison']['fields'][field]['original']
+                                      for field in fields}}
+        evidence['behavior:case:%d' % index] = sample
     for rule in rules_for_review:
         evidence['rule:' + rule['rule_id']] = rule
         for regression in rule['regressions']:

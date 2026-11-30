@@ -7,14 +7,18 @@ from capstone import Cs, CS_ARCH_ARM64, CS_MODE_LITTLE_ENDIAN
 from static_export import build_cfg
 from probe import digest
 from cleanup_analysis import analyze as analyze_cleanup
+from plan_patch import REGISTER_PATCH_STRATEGY, STACK_PATCH_STRATEGY, plan_patches
 from infer import canonical_slot
 
 def sha(b): return hashlib.sha256(b).hexdigest()
-def apply_plan(binary_path, plan, output_path, instruction_table, cfg, structure):
+def apply_plan(binary_path, plan, output_path, instruction_table, cfg, structure, *, transition_rules=None):
     original = Path(binary_path).read_bytes(); original_hash = sha(original)
     if Path(binary_path).resolve() == Path(output_path).resolve(): raise ValueError('output must differ from original')
     if plan.get('binary_id') != original_hash: raise ValueError('binary hash mismatch')
-    if plan.get('strategy') != 'arm64_direct_edges_v1': raise ValueError('unsupported patch strategy')
+    selected=next((c for c in structure.get('candidates',[]) if c.get('hub')==structure.get('selected_candidate')), {})
+    register=(selected.get('state_carrier') or {}).get('kind') == 'register'
+    if plan.get('strategy') != (REGISTER_PATCH_STRATEGY if register else STACK_PATCH_STRATEGY):
+        raise ValueError('unsupported patch strategy for selected dispatcher')
     if plan.get('unresolved'):
         issues = plan['unresolved']
         sources = {x.get('source_block') for x in issues if x.get('source_block')}
@@ -25,6 +29,12 @@ def apply_plan(binary_path, plan, output_path, instruction_table, cfg, structure
     for k, obj in [('instruction_table',instruction_table),('static_cfg',cfg),('structure_candidates',structure)]:
         if plan.get('input_hashes',{}).get(k) != digest(obj): raise ValueError('input hash mismatch: '+k)
     if any(x.get('status') != 'ready' or not x.get('audit',{}).get('passed') for x in plan['entries']): raise ValueError('entry not ready')
+    if register:
+        if not transition_rules or plan['input_hashes'].get('transition_rules') != digest(transition_rules):
+            raise ValueError('register patch requires matching transition rules')
+        proven_plan = plan_patches(binary_path, instruction_table, cfg, structure, transition_rules, {}, original_hash)
+        if plan != proven_plan:
+            raise ValueError('register patch plan differs from reproduced proof')
     elf=ELFFile(BytesIO(original))
     if elf['e_machine'] != 'EM_AARCH64': raise ValueError('not ARM64')
     sections=[s for s in elf.iter_sections() if s['sh_type'] != 'SHT_NOBITS' and s['sh_flags'] & 4]
@@ -53,9 +63,8 @@ def apply_plan(binary_path, plan, output_path, instruction_table, cfg, structure
     edge_end=int(instruction_table['instructions'][-1]['module_offset'],16)+4
     edge_ds=list(Cs(CS_ARCH_ARM64,CS_MODE_LITTLE_ENDIAN).disasm(edge_buf[offset(edge_start):offset(edge_end-4)+4],edge_start))
     edge_items=[{'module_offset':hex(i.address),'mnemonic':i.mnemonic,'operands':i.op_str,'bytes':i.bytes.hex()} for i in edge_ds]
-    selected=next((c for c in structure.get('candidates',[]) if c.get('hub')==structure.get('selected_candidate')), {})
-    state=canonical_slot(selected['state_slot']) if selected.get('state_slot') else None
-    proven,_=analyze_cleanup(edge_items,state)
+    state=canonical_slot(selected['state_slot']) if not register and selected.get('state_slot') else None
+    proven,_=analyze_cleanup(edge_items,state,register=register)
     proven_sites={(p['site'],p['kind'],p['old_bytes'],p['new_bytes']) for p in proven}
     requested={(p['site'],p['kind'],p['old_bytes'],p['new_bytes']) for p in cleanup.get('entries',[]) if p.get('kind') in ('dead_state_store','dead_register_write')}
     if requested and requested != proven_sites: raise ValueError('incomplete dependent cleanup proof')
@@ -132,7 +141,11 @@ def apply_plan(binary_path, plan, output_path, instruction_table, cfg, structure
                 if off < state_off+4 and state_off < off+width:
                     if i['mnemonic'] in ('ldr','ldur'): reads+=1
                     else: writes+=1
-        return {'total_blocks':len(bs),'reachable_blocks':len(seen_nodes), 'reachable_non_nop_instructions':sum(i['mnemonic']!='nop' for i in live), 'reachable_state_slot_reads':reads, 'reachable_state_slot_writes':writes}
+        result = {'total_blocks':len(bs),'reachable_blocks':len(seen_nodes),
+                  'reachable_non_nop_instructions':sum(i['mnemonic']!='nop' for i in live)}
+        if not register:
+            result.update(reachable_state_slot_reads=reads, reachable_state_slot_writes=writes)
+        return result
 
     before_cleanup=metrics(edge_buf[start_off:end_off]); after_cleanup=metrics(code)
     candidate=next((c for c in structure.get('candidates',[]) if c.get('hub')==structure.get('selected_candidate')), {})

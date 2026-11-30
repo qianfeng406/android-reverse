@@ -11,7 +11,7 @@ from normalize_capture import normalize
 from model_adapter import ReplayAdapter
 from model_adapter import CodexExecAdapter
 from discover import discover, to_dot, choose_model_rules, DEFAULT_RULES, D2_COMPOSITION_VERSION
-from probe import REGISTER_STRATEGY, compile_plan, normalize_probe_capture, selected_structure_id
+from probe import REGISTER_STRATEGY, compile_plan, normalize_probe_capture, verify_probe_handoff
 from probe import digest as artifact_digest
 from infer import infer_rules
 from rule_review import build_request as build_rule_review_request, ReplayRuleReviewAdapter, CodexRuleReviewAdapter
@@ -271,14 +271,10 @@ def main():
         structure = read(out, 'structure_candidates', bid)['data']
         observations = read(out, 'transition_observations', bid)['data']
         plan = read(out, 'compiled_probe_plan', bid)['data']
-        if (observations['plan_id'] != plan['plan_id'] or observations['structure_id'] != plan['structure_id']
-                or observations.get('strategy','stack_slot_v1') != plan.get('strategy','stack_slot_v1')):
-            raise ValueError('D3 observation/plan mismatch')
-        if plan['structure_id'] != selected_structure_id(structure, bid):
-            raise ValueError('D3 plan/current D2 structure mismatch')
-        if plan.get('strategy') == REGISTER_STRATEGY and plan['cfg_id'] != artifact_digest(cfg):
-            raise ValueError('D3 register plan/CFG mismatch')
-        rules, unresolved = infer_rules(instruction, cfg, structure, observations, bid)
+        register_paths = {}
+        verify_probe_handoff(plan, observations, structure, cfg, bid, register_paths=register_paths)
+        rules, unresolved = infer_rules(instruction, cfg, structure, observations, bid,
+                                        register_paths=register_paths)
         write(out, 'transition_rules', bid, rules)
         write(out, 'unresolved_rules', bid, unresolved)
         review_blocker(4, {'instruction_table':instruction,'static_cfg':cfg,'structure_candidates':structure,
@@ -332,7 +328,7 @@ def main():
         rules = read(out, 'transition_rules', bid)['data']
         if plan['input_hashes'].get('transition_rules') != artifact_digest(rules):
             raise ValueError('D5 transition rules changed')
-        result = apply_plan(args.binary, plan, args.patched_binary, instruction, cfg, structure)
+        result = apply_plan(args.binary, plan, args.patched_binary, instruction, cfg, structure, transition_rules=rules)
         spec = json.loads(Path(args.runner_spec).read_text(encoding='utf-8')) if args.runner_spec else None
         behavior = verify_behavior(spec, args.binary, args.patched_binary)
         static_passed = result['rollback_ok'] and result['static_checks']['reachable_dispatcher_blocks'] == 0
@@ -386,20 +382,9 @@ def main():
         if args.from_stage == 3:
             plan = artifacts['compiled_probe_plan']['data']
             observed = artifacts['transition_observations']['data']
-            if any(plan[k] != observed[k] for k in ('plan_id', 'structure_id', 'function')):
-                raise ValueError('D3 plan/observation mismatch')
-            if plan.get('strategy','stack_slot_v1') != observed.get('strategy','stack_slot_v1'):
-                raise ValueError('D3 strategy mismatch')
             structure = read(out, 'structure_candidates', bid)['data']
-            if plan['structure_id'] != selected_structure_id(structure, bid):
-                raise ValueError('D3 plan/current D2 structure mismatch')
-            if plan.get('strategy') == REGISTER_STRATEGY:
-                cfg = read(out, 'static_cfg', bid)['data']
-                if plan['cfg_id'] != artifact_digest(cfg):
-                    raise ValueError('D3 register plan/CFG mismatch')
-                replayed = normalize_probe_capture(observed['capture_source']['path'], bid, plan, structure, cfg)
-                if replayed != observed:
-                    raise ValueError('D3 register observations differ from the recorded capture')
+            cfg = read(out, 'static_cfg', bid)['data'] if plan.get('strategy') == REGISTER_STRATEGY else None
+            verify_probe_handoff(plan, observed, structure, cfg, bid)
         if args.from_stage == 4:
             rules = artifacts['transition_rules']['data']
             unresolved = artifacts['unresolved_rules']['data']

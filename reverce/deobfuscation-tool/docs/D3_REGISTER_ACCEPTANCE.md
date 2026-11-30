@@ -27,4 +27,4 @@
 
 ## 3. 交给 D4 的边界
 
-一次观测回答“这次写了什么，比较了什么，走到了哪里”。D4 还需识别写入表达式、静态验证可行路径和全部后继。当前 V2 对完整寄存器观测返回 `inference_capability_missing`，证据保存在 `transition_observations.json`。该能力缺口已有确定原因，模型在线调用数为零。命令与交接字段见[使用说明](USAGE.md#d3-定点采集与-d4-转移推导)。
+一次观测回答“这次写了什么，比较了什么，走到了哪里”。首次 D3 验收时，V2 对完整观测返回 `inference_capability_missing`，证据保存在 `transition_observations.json`。后续版本已用同一批原始事件通过 D4–D7，静态证明及设备验收见[寄存器比较链的转移推导与修复](REGISTER_REPAIR.md)。

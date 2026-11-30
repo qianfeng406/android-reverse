@@ -11,6 +11,8 @@ import unittest
 
 from cli import legacy
 from discover import CORE_RULES
+from apply_verify import compare_observables
+from v2_quality import build_quality
 
 
 ROOT = Path(__file__).resolve().parent
@@ -221,6 +223,59 @@ class PipelineV2Test(unittest.TestCase):
         self.assertEqual(reviewed['model']['adapter'], 'replay')
         self.assertEqual(reviewed['model']['online_calls_this_run'], 0)
         self.assertEqual(self.result('attempt')['stages'], completed['stages'])
+
+        targets = dict(review['quality_targets'], required_observable_fields=['output'])
+        report, request = build_quality(self.out, targets=targets)
+        self.assertIsNone(request)
+        self.assertIn('required_observable_fields_missing', [row['reason_code'] for row in report['issues']])
+
+        artifact = self.result('verification_report')
+        behavior = artifact['data']['behavior']
+        behavior['runner_spec']['observable_fields'] = ['output']
+        for case in behavior['cases']:
+            for side in ('original', 'patched'):
+                case[side]['stdout'] += '\nOBSERVABLES: {"output":"ab123456"}\n'
+            case['observable_comparison'] = compare_observables(case['original']['stdout'],
+                                                               case['patched']['stdout'], ['output'])
+        self.write(self.out/'verification_report.json', artifact)
+        report, request = build_quality(self.out, targets=targets)
+        self.assertEqual(report['issues'], [])
+        self.assertEqual(request['evidence']['behavior:case:0']['observables'], {'output': 'ab123456'})
+        self.assertEqual(request['evidence']['behavior:case:0']['runner_result'],
+                         behavior['cases'][0]['original']['return_value'])
+
+        verification = artifact['data']
+        memory_check = {'status': 'passed', 'method': 'unicorn_memory_access_sequence', 'profile': 'emulator',
+                        **{key: verification[key] for key in ('function', 'plan_hash', 'original_sha256', 'patched_sha256')},
+                        'cases': [{'input': 0, 'match': True, 'first_difference': None,
+                                   'original_memory_sha256': 'a' * 64, 'patched_memory_sha256': 'a' * 64,
+                                   'original_accesses': 4, 'patched_accesses': 4,
+                                   'original_output': 'ab123456', 'patched_output': 'ab123456'}]}
+        targets['required_path_check_method'] = memory_check['method']
+        self.write(self.out/'v2_path_check.json', memory_check)
+        report, request = build_quality(self.out, targets=targets)
+        self.assertIsNone(request)
+        self.assertIn({'earliest_stage': 6, 'reason_code': 'supplemental_path_check_inputs_missing', 'inputs': [2]},
+                      report['issues'])
+
+        memory_check['cases'].append(dict(memory_check['cases'][0], input=2))
+        self.write(self.out/'v2_path_check.json', memory_check)
+        report, request = build_quality(self.out, targets=targets)
+        self.assertEqual(report['issues'], [])
+        self.assertIn('artifact:v2_path_check', request['evidence_refs'])
+
+        memory_check['cases'][0]['patched_memory_sha256'] = 'b' * 64
+        self.write(self.out/'v2_path_check.json', memory_check)
+        report, request = build_quality(self.out, targets=targets)
+        self.assertIsNone(request)
+        self.assertIn('supplemental_path_check_difference', [row['reason_code'] for row in report['issues']])
+
+        behavior['cases'][0]['patched']['stdout'] = behavior['cases'][0]['patched']['stdout'].replace(
+            'ab123456', 'ab123457')
+        self.write(self.out/'verification_report.json', artifact)
+        report, request = build_quality(self.out, targets=targets)
+        self.assertIsNone(request)
+        self.assertIn('observable_fields_differ', [row['reason_code'] for row in report['issues']])
 
 
 if __name__ == '__main__':

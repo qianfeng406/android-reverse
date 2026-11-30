@@ -7,37 +7,117 @@ from capstone import Cs, CS_ARCH_ARM64, CS_MODE_ARM
 from elftools.elf.elffile import ELFFile
 from arm64_patch import encode_b, encode_b_cond
 from static_export import build_cfg
-from cleanup_analysis import analyze as analyze_cleanup
+from cleanup_analysis import analyze as analyze_cleanup, reg as _reg, register_effects
 from infer import canonical_slot, execute, inverse, slot, parts, val
 from probe import digest
+
+REGISTER_PATCH_STRATEGY = 'arm64_register_direct_edges_v1'
+STACK_PATCH_STRATEGY = 'arm64_direct_edges_v1'
 
 INVERTED_CONDITIONS = {'eq':'ne','ne':'eq','cs':'cc','hs':'lo','cc':'cs','lo':'hs',
                        'mi':'pl','pl':'mi','vs':'vc','vc':'vs','hi':'ls','ls':'hi',
                        'ge':'lt','lt':'ge','gt':'le','le':'gt'}
 
 
-def _reg(name):
-    if re.fullmatch(r'[wx]\d+', name):
-        return 'x' + name[1:]
-    return name
+def plan_register_edge(rule, alt, candidate, groups, blocks, decoded, entry, proof):
+    source = rule['source_block']
+    target = alt['target_block']
+    group = groups[source]
+    hub = candidate['hub']
+    route = alt['route_path']
+    region = set(candidate['dispatcher_blocks'])
+    writer_path, transfer_site, proven = proof.prove(source)
+    if (writer_path != [source, hub] or rule.get('writer_path') != writer_path
+            or rule.get('transfer_site') != transfer_site
+            or any(alt.get(key) != proven.get(key) for key in
+                   ('guard_ast', 'state_ast', 'target_block', 'route_path', 'comparison_facts'))):
+        raise ValueError('register_rule_static_proof_mismatch')
+    if not route or route[0] != hub or route[-1] != target or target not in blocks or target in region:
+        raise ValueError('register_route_boundary_mismatch')
+
+    site = group[-1]['module_offset']
+    successors = blocks[source]['successors']
+    removed = []
+    last = decoded[int(site, 16)]
+    if last.mnemonic == 'b':
+        edge_kind = 'branch'
+        kind = 'single'
+    elif entry and site == transfer_site and last.mnemonic in ('mov', 'movk'):
+        edge_kind = 'fallthrough'
+        kind = 'entry'
+        carrier = _reg(candidate['state_carrier']['register'])
+        if register_effects(last)[1] != {carrier}:
+            raise ValueError('register_entry_write_not_pure')
+        removed.append(last)
+    else:
+        raise ValueError('unsupported_register_transfer_template')
+    if successors != [{'target': hub, 'kind': edge_kind, 'in_function': True}]:
+        raise ValueError('register_hub_edge_mismatch')
+
+    for node, following in zip(route, route[1:]):
+        if node not in region or following not in {e['target'] for e in blocks[node]['successors'] if e['in_function']}:
+            raise ValueError('register_route_edge_mismatch')
+        for item in groups[node]:
+            insn = decoded[int(item['module_offset'], 16)]
+            # Only instructions whose effects are entirely in registers may be skipped.
+            if insn.mnemonic not in ('cmp', 'tst', 'b', 'nop') and not insn.mnemonic.startswith('b.'):
+                raise ValueError('unsafe_register_dispatch_instruction:' + item['module_offset'])
+            removed.append(insn)
+    changed = set().union(*(register_effects(insn)[1] for insn in removed))
+    pending = [(target, frozenset(changed))]
+    seen = set()
+    while pending:
+        node, remaining = pending.pop()
+        if not remaining or (node, remaining) in seen:
+            continue
+        seen.add((node, remaining))
+        alive = set(remaining)
+        for item in groups[node]:
+            effects = register_effects(decoded[int(item['module_offset'], 16)])
+            if effects is None:
+                raise ValueError('unknown_register_live_in_effect:' + item['module_offset'])
+            reads, writes = effects
+            if reads & alive:
+                raise ValueError('register_live_in:' + item['module_offset'] + ':' + ','.join(sorted(reads & alive)))
+            alive -= writes
+        if alive:
+            if groups[node][-1]['mnemonic'] == 'ret':
+                continue
+            edges = blocks[node]['successors']
+            if not edges or any(not e['in_function'] or e['kind'] not in ('branch', 'fallthrough') for e in edges):
+                raise ValueError('unknown_register_live_in_successor:' + node)
+            pending.extend((e['target'], frozenset(alive)) for e in edges)
+
+    addr = int(site, 16)
+    patch = {'site': site, 'old_bytes': bytes(last.bytes).hex(), 'new_bytes': encode_b(addr, int(target, 16)),
+             'kind': 'b', 'condition': None, 'target': target}
+    return {'source_block': source, 'kind': kind, 'status': 'ready', 'targets': [target], 'patches': [patch],
+            'audit': {'passed': True, 'checks': ['decoded bytes and CFG match ELF', 'register route rederived',
+                                               'skipped instructions have only checked register effects',
+                                               'changed register and flag values dead at target'],
+                      'skipped_blocks': route[:-1], 'changed_registers': sorted(changed)},
+            'evidence_refs': ['insn:' + site]}
 
 
 def plan_patches(binary_path, instruction_table, cfg, structure, transition_rules,
                  unresolved_rules, binary_id):
-    result = {'strategy': 'arm64_direct_edges_v1', 'function': transition_rules.get('function'),
+    candidate = next((c for c in structure.get('candidates', []) if c.get('hub') == structure.get('selected_candidate')), None)
+    register = ((candidate or {}).get('state_carrier') or {}).get('kind') == 'register'
+    result = {'strategy': REGISTER_PATCH_STRATEGY if register else STACK_PATCH_STRATEGY,
+              'function': transition_rules.get('function'),
               'binary_id': binary_id, 'plan_id': transition_rules.get('plan_id'),
               'input_hashes': {'instruction_table': digest(instruction_table), 'static_cfg': digest(cfg),
                                'structure_candidates': digest(structure), 'transition_rules': digest(transition_rules)},
               'entries': [], 'unresolved': list(unresolved_rules.get('unresolved', []))}
     rules = transition_rules.get('rules', [])
     counts = Counter(r.get('source_block') for r in rules)
-    candidate = next((c for c in structure.get('candidates', []) if c.get('hub') == structure.get('selected_candidate')), None)
     blocks = {b['start']: b for b in cfg.get('blocks', [])}
     instructions = instruction_table.get('instructions', [])
     engine = Cs(CS_ARCH_ARM64, CS_MODE_ARM); engine.detail = True
     groups = {}
     decoded = {}
     invalid = None
+    register_proof = None
     try:
         if hashlib.sha256(Path(binary_path).read_bytes()).hexdigest() != binary_id or transition_rules.get('binary_id') != binary_id:
             raise ValueError('binary_identity_mismatch')
@@ -64,10 +144,13 @@ def plan_patches(binary_path, instruction_table, cfg, structure, transition_rule
                 raise ValueError('incomplete_block:' + start)
             groups[start] = [i for i in instructions if lo <= int(i['module_offset'],16) < hi]
             groups[start].sort(key=lambda i: int(i['module_offset'],16))
+        if register:
+            from infer_register import RegisterProof
+            register_proof = RegisterProof(instruction_table, cfg, candidate)
     except (ValueError, KeyError, OSError) as e:
         invalid = str(e)
     region = set(candidate.get('dispatcher_blocks', [])) if candidate else set()
-    state = canonical_slot(candidate['state_slot']) if candidate and candidate.get('state_slot') else None
+    state = canonical_slot(candidate['state_slot']) if not register and candidate and candidate.get('state_slot') else None
 
     def access(i):
         d = decoded[int(i['module_offset'],16)]
@@ -105,7 +188,7 @@ def plan_patches(binary_path, instruction_table, cfg, structure, transition_rule
                 if source not in groups or not groups[source] or groups[source][-1]['mnemonic'] != 'ret' or rule.get('unresolved'):
                     raise ValueError('invalid_return_rule')
                 continue
-            if not candidate or not state: raise ValueError('missing_dispatcher')
+            if not candidate or not (state or register): raise ValueError('missing_dispatcher')
             if counts[source] != 1: raise ValueError('conflicting_source_rules')
             if any(x.get('source_block') == source for x in unresolved_rules.get('unresolved', [])): raise ValueError('source_has_unresolved_rule')
             if rule.get('unresolved'): raise ValueError('rule_unresolved')
@@ -114,6 +197,12 @@ def plan_patches(binary_path, instruction_table, cfg, structure, transition_rule
                 raise ValueError('unsupported_or_unproven_alternatives')
             cov = rule.get('coverage', {})
             if not cov.get('guards_disjoint') or not cov.get('guards_exhaustive'): raise ValueError('guards_not_complete')
+            if register:
+                if len(alts) != 1 or rule.get('transfer_kind') != 'state_write':
+                    raise ValueError('unsupported_register_rule')
+                result['entries'].append(plan_register_edge(rule, alts[0], candidate, groups, blocks,
+                                                            decoded, source == cfg['blocks'][0]['start'], register_proof))
+                continue
             group = groups[source]
             _, write, branch = execute(group)
             if not write or write[0] != state: raise ValueError('state_write_not_proven')
@@ -228,6 +317,7 @@ def plan_patches(binary_path, instruction_table, cfg, structure, transition_rule
                               'mnemonic': d.mnemonic, 'operands': d.op_str})
         graph = build_cfg(simulated)
         blocks_by_start = {b['start']: b for b in graph}
+        by_addr = {int(i['module_offset'], 16): i for i in simulated}
         todo = [simulated[0]['module_offset']]; reachable = set(); unknown = False
         while todo:
             node = todo.pop()
@@ -235,11 +325,21 @@ def plan_patches(binary_path, instruction_table, cfg, structure, transition_rule
             if node not in blocks_by_start:
                 unknown = True; continue
             reachable.add(node)
-            for edge in blocks_by_start[node]['successors']:
-                if edge['kind'] in ('indirect_unresolved', 'call_unresolved', 'call'):
+            block = blocks_by_start[node]
+            edges = block['successors']
+            if register and not edges and by_addr[int(block['end_exclusive'], 16) - 4]['mnemonic'] != 'ret':
+                unknown = True
+            for edge in edges:
+                if edge['kind'] in ('indirect_unresolved', 'call_unresolved', 'call') or (register and not edge.get('in_function')):
                     unknown = True
                 elif edge.get('in_function'): todo.append(edge['target'])
-        if unknown:
+        reachable_dispatch = register and any(int(n, 16) <= int(site, 16) < int(blocks_by_start[n]['end_exclusive'], 16)
+                                              for n in reachable for site in region)
+        if register and (unknown or reachable_dispatch):
+            result['unresolved'].append({'source_block': cfg['blocks'][0]['start'],
+                                         'reason': 'unknown_register_control_flow' if unknown else 'register_dispatcher_still_reachable'})
+            cleanup['unresolved'].append({'reason': 'edge_plan_incomplete'})
+        elif unknown:
             cleanup['unresolved'].append({'reason': 'unknown_reachable_control_flow'})
         else:
             # Fold a conditional fallthrough through a single-branch block only
@@ -249,7 +349,6 @@ def plan_patches(binary_path, instruction_table, cfg, structure, transition_rule
                 for e in blocks_by_start[n]['successors']:
                     if e.get('in_function') and e['target'] in incoming:
                         incoming[e['target']].append(n)
-            by_addr = {int(i['module_offset'], 16): i for i in simulated}
             for n in sorted(reachable, key=lambda x:int(x,16)):
                 block = blocks_by_start[n]; a = int(block['end_exclusive'],16)-4
                 first = by_addr[a]; second = by_addr.get(a+4)
@@ -271,7 +370,7 @@ def plan_patches(binary_path, instruction_table, cfg, structure, transition_rule
                 cleanup['entries'].append({'site':hex(a+4), 'old_bytes':second['bytes'],
                     'new_bytes':'1f2003d5', 'kind':'trampoline_nop', 'paired_site':hex(a),
                     'reason':'branch folded into preceding inverted condition'})
-            proven, skipped = analyze_cleanup(simulated, state)
+            proven, skipped = analyze_cleanup(simulated, state, register=register)
             cleanup['entries'].extend(proven)
             cleanup['unresolved'].extend(skipped)
             already = {p['site'] for p in cleanup['entries']}

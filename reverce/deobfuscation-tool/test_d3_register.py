@@ -8,7 +8,7 @@ import tempfile
 import unittest
 
 from cli import write
-from infer import InferenceCapabilityGap, infer_rules
+from infer import infer_rules
 from probe import compile_plan, digest, normalize_probe_capture, probe_capability_gap
 from test_d2_composition import BINARY_ID, register_router, run_d2
 from v2_feedback_bridge import issue_for
@@ -90,9 +90,10 @@ class D3RegisterTest(unittest.TestCase):
         self.plan = compile_plan(self.instructions, self.cfg, self.structure, self.probes, BINARY_ID)
         self.events = raw_events(self.sample, self.plan)
 
-    def observed(self, events):
+    def observed(self, events, *, register_paths=None):
         write_capture(self.capture, events)
-        result = normalize_probe_capture(self.capture, BINARY_ID, self.plan, self.structure, self.cfg)
+        result = normalize_probe_capture(self.capture, BINARY_ID, self.plan, self.structure, self.cfg,
+                                         register_paths=register_paths)
         validate('transition_observations', result, BINARY_ID)
         return result
 
@@ -127,7 +128,8 @@ class D3RegisterTest(unittest.TestCase):
                 self.assertEqual(reads[labels['check_exit']]['site'], labels['check_exit'])
 
     def test_pairs_write_reads_and_observed_execution_target(self):
-        result = self.observed(self.events)
+        paths = {}
+        result = self.observed(self.events, register_paths=paths)
         self.assertEqual(len(result['records']), 3)
         first = self.record(result)
         self.assertTrue(first['quality']['complete'], first['quality'])
@@ -144,9 +146,17 @@ class D3RegisterTest(unittest.TestCase):
         self.assertTrue(second['quality']['complete'], second['quality'])
         self.assertEqual(second['route']['eventual_target'], self.labels['done'])
         self.assertEqual(second['route']['dispatch_reads'][-1]['values'], {'w19': value(0x53)})
-        with self.assertRaises(InferenceCapabilityGap) as error:
-            infer_rules(self.instructions, self.cfg, self.structure, result, BINARY_ID)
-        self.assertEqual(error.exception.gap['required_capability'], 'infer_state_transition_rules')
+        rules, unresolved = infer_rules(self.instructions, self.cfg, self.structure, result, BINARY_ID,
+                                        register_paths=paths)
+        self.assertEqual(unresolved['unresolved'], [])
+        source = next(rule for rule in rules['rules'] if rule['source_block'] == self.labels['first'])
+        self.assertEqual(source['writer_path'], [self.labels[n] for n in ('first', 'shared_return', 'hub')])
+        alternative, = source['alternatives']
+        self.assertEqual(alternative['status'], 'observed_and_static_proven')
+        self.assertEqual(alternative['observation_ids'], [first['id']])
+        self.assertEqual(alternative['route_path'], [self.labels[n] for n in ('hub', 'check_second', 'second')])
+        self.assertEqual([fact['values'] for fact in alternative['comparison_facts']],
+                         [read['values'] for read in reads])
 
     def test_focused_window_does_not_pair_reads_outside_the_origin(self):
         events = raw_events(self.sample, self.plan, 'first shared_return hub check_second second'.split(),
@@ -366,6 +376,43 @@ class D3RegisterTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'corroborating register observations'):
             validate('transition_observations', observed, BINARY_ID)
 
+    def test_d4_checks_noncarrier_operand_even_when_branch_result_is_unchanged(self):
+        paths = {}
+        observed = self.observed(self.events, register_paths=paths)
+        first = self.record(observed)
+        first['route']['dispatch_reads'][0]['values']['w23'] = value(0x10053)
+        rules, gaps = infer_rules(self.instructions, self.cfg, self.structure, observed, BINARY_ID,
+                                 register_paths=paths)
+        source = next(rule for rule in rules['rules'] if rule['source_block'] == self.labels['first'])
+        alternative, = source['alternatives']
+        self.assertEqual(alternative['status'], 'contradicted')
+        self.assertEqual(alternative['comparison_facts'][0]['values']['w23'], value(0x30053))
+        self.assertEqual(gaps['unresolved'], [{'source_block': self.labels['first'],
+                                               'observation_id': first['id'],
+                                               'reason': 'dispatcher_read_mismatch'}])
+
+    def test_d4_requires_matching_canonical_capture_path(self):
+        paths = {}
+        observed = self.observed(self.events, register_paths=paths)
+        first = self.record(observed)
+        identity = first['id']
+        original = paths.pop(identity)
+        self.assertEqual(original, [self.labels[name] for name in
+                                    ('first', 'shared_return', 'hub', 'check_second', 'second')])
+        _, gaps = infer_rules(self.instructions, self.cfg, self.structure, observed, BINARY_ID,
+                              register_paths=paths)
+        self.assertEqual(gaps['unresolved'], [{'source_block': self.labels['first'],
+                                               'observation_id': identity,
+                                               'reason': 'unverified_observation_path'}])
+        paths[identity] = [*original[:1], self.labels['miss'], *original[2:]]
+        rules, gaps = infer_rules(self.instructions, self.cfg, self.structure, observed, BINARY_ID,
+                                 register_paths=paths)
+        source = next(rule for rule in rules['rules'] if rule['source_block'] == self.labels['first'])
+        self.assertEqual(source['alternatives'][0]['status'], 'contradicted')
+        self.assertEqual(gaps['unresolved'], [{'source_block': self.labels['first'],
+                                               'observation_id': identity,
+                                               'reason': 'observation_conflict'}])
+
     def test_cli_saved_artifacts_from_discover_through_register_d4_handoff(self):
         for artifact, data in {
             'binary_manifest': {'sha256': BINARY_ID, 'filename': 'register-fixture.so'},
@@ -397,24 +444,27 @@ class D3RegisterTest(unittest.TestCase):
         run('stage', '--from-stage', 3)
         self.assertTrue(self.record(data('transition_observations'))['quality']['complete'])
         self.assertIsNone(issue_for(self.output, 3))
-        # The register observation can be complete while D4 still lacks a register evaluator.
-        result = run('infer', succeeds=False)
-        self.assertRegex(result.stderr, r'(?is)(D4|infer).*register')
-        self.assertFalse((self.output / 'transition_rules.json').exists())
-        issue = issue_for(self.output, 4)
-        self.assertEqual(issue['earliest_stage'], 4)
-        decision = decide_issue(issue)
-        self.assertEqual(decision['action'], 'pending')
-        self.assertEqual(decision['reason_code'], 'inference_capability_missing')
-        self.assertEqual(decision['capability_gap']['strategy'], 'register_v1')
+        run('infer')
+        run('stage', '--from-stage', 4)
+        self.assertEqual(data('transition_rules')['strategy'], 'register_v1')
+        self.assertEqual(data('unresolved_rules')['unresolved'], [])
+        self.assertIsNone(issue_for(self.output, 4))
 
         observed = data('transition_observations')
         tampered = deepcopy(observed)
         self.record(tampered)['route']['eventual_target'] = self.labels['miss']
         write(self.output, 'transition_observations', BINARY_ID, tampered)
+        result = run('infer', succeeds=False)
+        self.assertIn('D3 register observations differ from the recorded capture', result.stderr)
         result = run('stage', '--from-stage', 3, succeeds=False)
         self.assertRegex(result.stderr, r'(?i)observation|capture')
         write(self.output, 'transition_observations', BINARY_ID, observed)
+
+        original = self.capture.read_bytes()
+        self.capture.write_bytes(original + b'\n')
+        result = run('infer', succeeds=False)
+        self.assertIn('D3 register observations differ from the recorded capture', result.stderr)
+        self.capture.write_bytes(original)
 
         cfg = deepcopy(self.cfg)
         cfg['blocks'][0]['evidence'].append('fixture:changed')
