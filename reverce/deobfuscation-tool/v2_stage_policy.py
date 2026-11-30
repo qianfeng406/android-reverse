@@ -52,6 +52,11 @@ def decide_issue(issue):
         return action('pending', 'script_budget_exhausted')
     if issue.get('handoff_ready') is True:
         return action('handoff', 'stage_ready')
+    if root == 'probe_capability_missing' and stage == 3 and quality == 'complete':
+        gap = issue.get('capability_gap')
+        if not isinstance(gap, dict) or gap.get('required_capability') != 'collect_state_writes_and_route_reads':
+            raise ValueError('D3 capability issue requires the missing probe operation')
+        return action('pending', root, capability_gap=gap)
     upstream = issue.get('upstream_issue')
     if upstream is not None:
         if not isinstance(upstream, str) or not upstream.strip() or earliest >= stage:

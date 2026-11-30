@@ -1,13 +1,15 @@
 import tempfile
 import unittest
+from copy import deepcopy
 from pathlib import Path
 from unittest.mock import patch
 
 from discover import DEFAULT_RULES
-from probe import digest, selected_structure_id
+from probe import ProbeCapabilityGap, compile_plan, digest, selected_structure_id
 from v2_feedback_bridge import issue_for
 from v2_quality import feedback_request
 from v2_stage_policy import decide_issue
+from validation import validate
 
 
 class FeedbackBridgeTest(unittest.TestCase):
@@ -78,6 +80,45 @@ class FeedbackBridgeTest(unittest.TestCase):
         self.assert_action(3, 'recollect')
         observed['plan_id'] = 'stale'
         self.assert_action(3, 'refresh_inputs')
+
+    def test_register_handoff_records_missing_d3_probe_capability(self):
+        candidate = self.structure['candidates'][0]
+        candidate.pop('state_slot')
+        candidate['state_carrier'] = {'kind': 'register', 'register': 'w17', 'width': 32}
+        self.structure['d2_composition'] = {'recipes': ['register_comparison_chain_v1'],
+                                            'exhausted': True, 'diagnostic_regions': []}
+        (self.out/'compiled_probe_plan.json').unlink()
+        self.assertIsNone(issue_for(self.out, 2))
+        issue = self.assert_action(3, 'pending')
+        self.assertEqual(issue['earliest_stage'], 3)
+        self.assertEqual(issue['root_cause'], 'probe_capability_missing')
+        self.assertEqual(issue['capability_gap']['carrier'], candidate['state_carrier'])
+        self.assertEqual(decide_issue(issue)['capability_gap'], issue['capability_gap'])
+        with self.assertRaises(ProbeCapabilityGap):
+            compile_plan(self.data['instruction_table'], self.data['static_cfg'], self.structure,
+                         self.data['probe_plan'], self.bid)
+
+    def test_corrupt_register_handoff_cannot_select_a_planner(self):
+        from test_d2_composition import register_router, run_d2
+
+        structure, _ = run_d2(register_router())
+        validate('structure_candidates', structure, self.bid)
+        candidate = structure['candidates'][0]
+        for mutation in ({'state_slot': 'sp+0x10'}, {'state_writers': [candidate['hub']]},
+                         {'comparison_points': []}, {'observation_windows': []}):
+            with self.subTest(mutation=mutation):
+                broken = deepcopy(structure)
+                broken['candidates'][0].update(mutation)
+                with self.assertRaisesRegex(ValueError, 'register candidate|register handoff'):
+                    validate('structure_candidates', broken, self.bid)
+        broken = deepcopy(structure)
+        broken['selected_candidate'] = None
+        with self.assertRaisesRegex(ValueError, 'selected proof'):
+            validate('structure_candidates', broken, self.bid)
+        binding = next(row for row in broken['d2_composition']['bindings'] if row['status'] == 'supported')
+        binding['roles']['F']['status'] = 'missing'
+        with self.assertRaisesRegex(ValueError, 'supported binding roles'):
+            validate('structure_candidates', broken, self.bid)
 
     def test_inference_conflict_requires_retest_and_downstream_reuses_problem(self):
         row = {'source_block': '0x20', 'reason': 'observation_conflict', 'observation_id': 'witness'}

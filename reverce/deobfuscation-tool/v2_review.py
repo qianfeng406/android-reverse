@@ -124,6 +124,12 @@ def validate_feedback(request, proposal):
     validate_diagnostic(request, proposal)
     if not set(proposal['rule_ids']) <= set(request['available_rule_ids']):
         raise ValueError('diagnostic suggests an unavailable or excluded rule')
+    if request['stage'] == 2 and 'd2:composition' in request['evidence']:
+        action = proposal['next_action']
+        if action == 'review_patch' or bool(proposal['rule_ids']) != (action == 'use_registered_rule'):
+            raise ValueError('D2 diagnostic action and registered rule parameters disagree')
+        if action == 'use_registered_rule' and proposal['probe_sites']:
+            raise ValueError('D2 rule selection does not accept probe sites')
     return proposal
 
 

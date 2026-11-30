@@ -53,11 +53,106 @@ def validate(kind, data, binary_id):
             require(isinstance(edge,dict) and edge.get('source') in nodes and edge.get('target') in nodes
                     and isinstance(edge.get('count'),int) and edge['count'] > 0 and edge.get('direct_cfg_edge') is None
                     and isinstance(edge.get('event_evidence'),list), 'observed edge')
+
+        def points(row, fields, key):
+            records = row.get(key)
+            require(isinstance(records, list) and all(
+                isinstance(point, dict) and point.get('block') in nodes
+                and all(offset(point.get(field)) for field in fields) for point in records), key)
+            return {point['block'] for point in records}
+
+        def check_binding(row):
+            require(isinstance(row, dict) and row.get('hub') in nodes
+                    and isinstance(row.get('recipe'), str) and row.get('status') in
+                    ('supported', 'refuted', 'unexplained_route', 'ambiguous_routes', 'equivalent_return_region'),
+                    'composition binding')
+            carrier = row.get('carrier')
+            require(isinstance(carrier, dict), 'carrier')
+            if carrier.get('kind') == 'register':
+                require(carrier.get('width') == 32 and isinstance(carrier.get('register'), str)
+                        and re.fullmatch(r'w(?:[12]?\d|30)', carrier['register']) is not None, 'register carrier')
+            else:
+                require(carrier.get('kind') == 'stack_slot' and isinstance(carrier.get('slot'), str)
+                        and carrier.get('width') in (None, 8, 16, 32, 64, 128), 'stack carrier')
+            roles = row.get('roles')
+            require(isinstance(roles, dict) and set(roles) == set('ABCDEF')
+                    and all(isinstance(fact, dict) and isinstance(fact.get('rule'), str)
+                            and isinstance(fact.get('type'), str) and fact.get('status') in
+                            ('satisfied', 'refuted', 'missing', 'not_applicable')
+                            and (fact.get('reason') is None or isinstance(fact.get('reason'), str))
+                            and (fact.get('evidence') == [] or refs(fact.get('evidence')))
+                            for fact in roles.values()), 'composition roles')
+            require(row['status'] != 'supported' or all(fact['status'] == 'satisfied'
+                                                       for fact in roles.values()), 'supported binding roles')
+            writers = points(row, ('write_at',), 'writer_points')
+            comparisons = points(row, ('compare_at', 'branch_at'), 'comparison_points')
+            windows = row.get('observation_windows')
+            require(isinstance(windows, list) and all(
+                isinstance(window, dict) and window.get('source') in writers
+                and window.get('hub') == row['hub'] and isinstance(window.get('path'), list)
+                and len(window['path']) >= 2 and window['path'][0] == window['source']
+                and window['path'][-1] == row['hub'] and all(block in nodes for block in window['path'])
+                and refs(window.get('evidence')) and len(window['evidence']) >= 3 for window in windows),
+                'return observation windows')
+            require(isinstance(row.get('side_effects'), list) and all(offset(site) for site in row['side_effects']),
+                    'side effects')
+            require(row.get('evidence') == [] or refs(row.get('evidence')), 'binding evidence')
+            return writers, comparisons, windows
+
+        composition = data.get('d2_composition')
+        supported = {}
+        if composition is not None:
+            require(isinstance(composition, dict) and isinstance(composition.get('version'), str)
+                    and refs(composition.get('recipes')) and type(composition.get('exhausted')) is bool
+                    and all(isinstance(composition.get(key), list) for key in ('bindings', 'diagnostic_regions')),
+                    'composition')
+            for binding in composition['bindings']:
+                writers, comparisons, windows = check_binding(binding)
+                require(binding['recipe'] in composition['recipes'], 'unselected binding recipe')
+                if binding['status'] == 'supported' and binding['carrier']['kind'] == 'register':
+                    require(len(writers) >= 2 and len(comparisons) >= 2 and windows, 'register proof')
+                    supported[(binding['hub'], binding['carrier']['register'])] = binding
+            for region in composition['diagnostic_regions']:
+                writers, comparisons, windows = check_binding(region)
+                capable_witness = (len(comparisons) >= 2 and writers and windows
+                                   if region['carrier']['kind'] == 'register'
+                                   else region['status'] == 'ambiguous_routes')
+                require(capable_witness and isinstance(region.get('counterexamples'), list)
+                        and all(isinstance(reason, str) for reason in region['counterexamples']),
+                        'direct route witness')
+        if 'd2_input_identity' in data:
+            require(isinstance(data['d2_input_identity'], str)
+                    and re.fullmatch(r'[0-9a-f]{64}', data['d2_input_identity']) is not None, 'D2 input identity')
         for candidate in data['candidates']:
             require(isinstance(candidate,dict) and candidate.get('hub') in nodes and candidate.get('status') == 'hypothesis'
-                    and isinstance(candidate.get('state_slot'),str) and isinstance(candidate.get('dispatcher_blocks'),list)
+                    and isinstance(candidate.get('dispatcher_blocks'),list)
                     and refs(candidate.get('evidence')) and isinstance(candidate.get('state_writers'),list), 'candidate')
             require(all(x in nodes for x in candidate['dispatcher_blocks']+candidate['state_writers']), 'candidate blocks')
+            if 'state_carrier' not in candidate:
+                require(isinstance(candidate.get('state_slot'), str), 'stack candidate')
+                continue
+            carrier = candidate['state_carrier']
+            require('state_slot' not in candidate and isinstance(carrier, dict)
+                    and isinstance(carrier.get('register'), str), 'register candidate')
+            binding = supported.get((candidate['hub'], carrier['register']))
+            require(binding is not None and len(supported) == 1 and carrier == binding['carrier']
+                    and composition['exhausted']
+                    and candidate['hub'] == data.get('selected_candidate')
+                    and sum(isinstance(c, dict) and c.get('hub') == candidate['hub']
+                            for c in data['candidates']) == 1,
+                    'register candidate without distinct selected proof')
+            require(isinstance(binding.get('dispatcher_blocks'), list)
+                    and isinstance(binding.get('execution_entries'), list)
+                    and all(block in nodes for block in binding['execution_entries'])
+                    and all(candidate.get(key) == binding.get(key) for key in
+                            ('writer_points', 'comparison_points', 'observation_windows', 'side_effects',
+                             'evidence', 'dispatcher_blocks', 'execution_entries')),
+                    'register handoff facts differ from binding')
+            require(candidate['state_writers'] == sorted({point['block'] for point in binding['writer_points']},
+                                                        key=lambda value: int(value, 16))
+                    and candidate.get('comparison_blocks') == sorted(
+                        {point['block'] for point in binding['comparison_points']}, key=lambda value: int(value, 16)),
+                    'register handoff source or route blocks')
         require(data.get('selected_candidate') is None or data['selected_candidate'] in {x['hub'] for x in data['candidates']}, 'selection')
     elif kind == 'probe_plan':
         require(data.get('candidate_hub') is None or offset(data['candidate_hub']), 'candidate hub')

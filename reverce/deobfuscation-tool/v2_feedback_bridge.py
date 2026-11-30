@@ -6,7 +6,7 @@ from cli import read
 from cleanup_analysis import KNOWN
 from discover import DEFAULT_RULES
 from model_policy import real_behavior_difference
-from probe import digest, selected_structure_id
+from probe import digest, probe_capability_gap, selected_structure_id
 from v2_quality import file_hash, read_json
 
 STAGES = {'instruction_table': 0, 'static_cfg': 0, 'structure_candidates': 2,
@@ -42,7 +42,8 @@ def issue_for(out, stage):
         return data[name]
 
     def make(root, evidence, *, earliest=stage, quality='complete', sources=(), tried=(),
-             options=(), exhausted=False, affects=True, retest=False, upstream=None):
+             options=(), exhausted=False, affects=True, retest=False, upstream=None,
+             capability_gap=None, excluded_rules=()):
         facts = {ref: evidence[ref] for ref in sorted(evidence)}
         issue = {
             'stage': stage, 'earliest_stage': earliest, 'root_cause': root, 'quality': quality,
@@ -55,6 +56,10 @@ def issue_for(out, stage):
         }
         if upstream:
             issue['upstream_issue'] = upstream
+        if capability_gap:
+            issue['capability_gap'] = capability_gap
+        if excluded_rules:
+            issue['excluded_rules'] = list(excluded_rules)
         return issue
 
     def option(action, expected_fact):
@@ -104,29 +109,100 @@ def issue_for(out, stage):
                 or compiled.get('strategy', 'stack_slot_v1') != observed.get('strategy', 'stack_slot_v1')):
             raise StageArtifactError('transition_observations', True, 'D3 observations differ from compiled plan')
 
+    def direct_route_facts(row, *, paired=False):
+        compare = row['comparison_points'][:2 if paired else 4]
+        windows = [{**window, 'evidence': window['evidence'] if len(window['evidence']) <= 6
+                    else window['evidence'][:4] + window['evidence'][-2:]}
+                   for window in row['observation_windows'][:1 if paired else 2]]
+        observed_sources = {window['source'] for window in windows}
+        remaining = sorted(row['writer_points'], key=lambda point: (
+            point['block'] not in observed_sources, -int(point['write_at'], 16)))
+        representatives = {}
+        for point in remaining:
+            representatives.setdefault(point['block'], point)
+        selected = list(representatives.values()) + [point for point in remaining
+                                                       if point is not representatives[point['block']]]
+        writers = [{'block': point['block'], 'write_at': point['write_at'],
+                    'definitions': [part['write_at'] for part in point.get('definitions', [])[:1 if paired else 2]],
+                    'overwritten_definitions': [part['write_at'] for part in
+                                                point.get('overwritten_definitions', [])[:1 if paired else 2]]}
+                   for point in selected[:2 if paired else 3]]
+        sources = {row['hub'], *observed_sources, *(point['block'] for point in compare + writers)}
+        return sources, {
+            'hub': row['hub'], 'carrier': row['carrier'], 'comparison_points': compare,
+            'writer_points': writers, 'observation_windows': windows,
+            'counterexamples': row['counterexamples'][:6],
+            'side_effects': row['side_effects'][:4 if paired else 6],
+            'roles': {role: {'status': fact['status'], 'reason': fact['reason']}
+                      for role, fact in row.get('roles', {}).items()},
+            'unresolved_fact': ('path-specific reaching definitions and competing interpretations'
+                                if row['status'] == 'unexplained_route' else 'which binding explains the route'),
+            'question': ('Which definitions reach the branch-setting comparisons, and which '
+                         'observation distinguishes the competing interpretations of the state?'),
+        }
+
+    def direct_route_issue(rows, evidence, exhausted, rules):
+        sources = set()
+        details = []
+        for index, row in enumerate(rows):
+            blocks, facts = direct_route_facts(row, paired=len(rows) > 1)
+            sources.update(blocks)
+            details.append(facts)
+            evidence['d2:direct_route' if index == 0 else 'd2:competing_route'] = facts
+            for window in facts['observation_windows']:
+                for ref in window['evidence']:
+                    context = {'source': window['source'], 'hub': window['hub']}
+                    contexts = evidence.setdefault(ref, [])
+                    if context not in contexts:
+                        contexts.append(context)
+        slice_for(sources, details, evidence)
+        return make(rows[0]['status'], evidence, sources=sources, tried=['registered_structure_checks'],
+                    exhausted=exhausted, excluded_rules=rules)
+
     def issue_d2(structure):
         candidates = structure['candidates']
         missing_rules = sorted(set(DEFAULT_RULES)-set(structure['rules_enabled']))
         evidence = {'artifact:structure_candidates': {'selected': structure['selected_candidate'],
                                                       'candidate_count': len(candidates)}}
+        composition = structure.get('d2_composition')
+        if composition and any(row.get('state_carrier', {}).get('kind') == 'register'
+                               and row['hub'] == structure['selected_candidate'] for row in candidates):
+            return None
         if candidates:
             def score(row):
                 return (len(row['state_writers']), len(row['comparison_blocks']), row['fan_in'])
             tied = [row for row in candidates if score(row) == score(candidates[0])]
-            if len({(row['hub'], row['state_slot']) for row in tied}) == 1 and (
+            if len({(row['hub'], row.get('state_slot')) for row in tied}) == 1 and (
                     structure['selected_candidate'] == tied[0]['hub']):
                 return None
         if missing_rules:
             evidence['d2:registered_options'] = missing_rules
             return make('registered_rules_not_tried', evidence, options=[
                 option('use_registered_rule', 'Rerun structure checks with all registered rules enabled.')])
+        if composition:
+            evidence['d2:composition'] = {
+                'version': composition.get('version'), 'recipes': composition['recipes'],
+                'exhausted': composition['exhausted'], 'selector': structure.get('strategy'),
+                'input_identity': structure.get('d2_input_identity'),
+            }
+            diagnostics = composition['diagnostic_regions']
+            ambiguous = [row for row in diagnostics if row['status'] == 'ambiguous_routes']
+            relevant = ambiguous[:2]
+            if not relevant and not candidates:
+                relevant = [row for row in diagnostics if row['status'] == 'unexplained_route'][:1]
+            if relevant:
+                return direct_route_issue(relevant, evidence, composition['exhausted'],
+                                          sorted(structure['rules_enabled']))
         if candidates:
             sources = {row['hub'] for row in tied}
             for index, row in enumerate(tied[:4]):
                 evidence['d2:candidate:%d' % index] = {key: row[key] for key in
-                    ('hub', 'state_slot', 'state_writers', 'comparison_blocks', 'counterexamples')}
+                    ('hub', 'state_slot', 'state_carrier', 'state_writers', 'comparison_blocks', 'counterexamples')
+                    if key in row}
             return make('ambiguous_routes', slice_for(sources, tied[:4], evidence),
-                        sources=sources, tried=['registered_structure_checks'], exhausted=True)
+                        sources=sources, tried=['registered_structure_checks'],
+                        exhausted=composition['exhausted'] if composition else True,
+                        excluded_rules=sorted(structure['rules_enabled']) if composition else ())
 
         # A positive indirect-route witness needs multiple observed predecessors and targets.
         edges = [row for row in structure['observed_graph']['observed_transitions'] if row.get('event_evidence')]
@@ -139,14 +215,25 @@ def issue_for(out, stage):
                       if len(incoming.get(row['start'], [])) >= 2 and len(outgoing.get(row['start'], [])) >= 2
                       and any(edge['kind'] == 'indirect_unresolved' for edge in row['successors'])), None)
         if focus is None:
-            return make('no_supported_structure', evidence, quality='unknown', affects=False)
+            return make('no_supported_structure', evidence, quality='complete' if composition else 'unknown',
+                        exhausted=composition['exhausted'] if composition else False, affects=False)
         for index, row in enumerate(incoming[focus][:4] + outgoing[focus][:4]):
             evidence['d2:route:%d' % index] = {'source': row['source'], 'target': row['target'],
                                               'representative': row['event_evidence'][0]}
         return make('unexplained_route', slice_for({focus}, [], evidence), sources=[focus],
-                    tried=['registered_structure_checks'], exhausted=True)
+                    tried=['registered_structure_checks'],
+                    exhausted=composition['exhausted'] if composition else True,
+                    excluded_rules=sorted(structure['rules_enabled']) if composition else ())
 
     def issue_d3(structure):
+        if structure['selected_candidate'] is not None:
+            gap = probe_capability_gap(structure)
+            if gap:
+                if get('probe_plan')['candidate_hub'] != gap['hub']:
+                    raise StageArtifactError('probe_plan', True, 'D2 candidate/probe plan mismatch')
+                evidence = {'d3:probe_capability': dict(gap, structure_id=selected_structure_id(structure, bid))}
+                return make('probe_capability_missing', evidence, sources=[gap['hub']],
+                            exhausted=True, capability_gap=gap)
         compiled = check_d3(structure)
         observed = get('transition_observations') if (out/'transition_observations.json').is_file() else None
         if observed is not None:

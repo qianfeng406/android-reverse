@@ -10,7 +10,7 @@ from static_export import export
 from normalize_capture import normalize
 from model_adapter import ReplayAdapter
 from model_adapter import CodexExecAdapter
-from discover import discover, to_dot, choose_model_rules, DEFAULT_RULES
+from discover import discover, to_dot, choose_model_rules, DEFAULT_RULES, D2_COMPOSITION_VERSION
 from probe import compile_plan, normalize_probe_capture, selected_structure_id, digest as artifact_digest
 from infer import infer_rules
 from rule_review import build_request as build_rule_review_request, ReplayRuleReviewAdapter, CodexRuleReviewAdapter
@@ -131,7 +131,7 @@ def main():
     a.add_argument('--function-size', help='size in bytes of the function starting at --function-rva (decimal or hex)')
     a = sub.add_parser('import-capture'); a.add_argument('--binary', required=True); a.add_argument('--module', required=True); a.add_argument('--capture', required=True); a.add_argument('--output', required=True); a.add_argument('--merge', action='store_true')
     a = sub.add_parser('replay'); a.add_argument('--request', required=True); a.add_argument('--saved', required=True); a.add_argument('--output', required=True)
-    a = sub.add_parser('discover'); a.add_argument('--output', required=True); a.add_argument('--rules', default=','.join(DEFAULT_RULES)); a.add_argument('--strategy', default='stack_comparison_chain_v1'); a.add_argument('--use-model', action='store_true'); a.add_argument('--model-timeout', type=int, default=120); add_policy_args(a)
+    a = sub.add_parser('discover'); a.add_argument('--output', required=True); a.add_argument('--rules', default=','.join(DEFAULT_RULES)); a.add_argument('--strategy', help='D2 recipe selector (default: all compatible recipes)'); a.add_argument('--use-model', action='store_true'); a.add_argument('--model-timeout', type=int, default=120); add_policy_args(a)
     a.add_argument('--trace-index'); a.add_argument('--module', help='module identity used when indexing the capture')
     a.add_argument('--trace-version', type=int, help='read the sealed graph at this version')
     a = sub.add_parser('plan-probes'); a.add_argument('--output', required=True); add_policy_args(a, timeout=True)
@@ -210,7 +210,8 @@ def main():
             slices = [{'address':i['module_offset'],'mnemonic':i['mnemonic'],'operands':i['operands']}
                       for i in instruction['instructions'] if any(a <= int(i['module_offset'],16) < z for a,z in spans)][:48]
             refs = sorted({ref for x in selected for ref in x['evidence']} | {'insn:'+i['address'] for i in slices})
-            summaries = [{'hub':x['hub'], 'state_slot':x['state_slot'], 'fan_in':x['fan_in'],
+            summaries = [{'hub':x['hub'], **({'state_slot':x['state_slot']} if 'state_slot' in x
+                                          else {'state_carrier':x['state_carrier']}), 'fan_in':x['fan_in'],
                           'observed_visits':x['observed_visits'], 'comparison_blocks':x['comparison_blocks'][:5],
                           'state_writers':x['state_writers'][:5], 'counterexamples':x['counterexamples']}
                          for x in selected]
@@ -224,6 +225,10 @@ def main():
                 structure, plan = discover(instruction, cfg, trace, rules, bid, args.strategy)
                 structure['model_rule_selection'] = requested
             write(out, 'model_proposal', bid, {'request':request,'proposal':proposal,'adapter':'codex_exec'})
+        structure['d2_input_identity'] = artifact_digest({
+            'engine': D2_COMPOSITION_VERSION, 'strategy': args.strategy, 'rules': rules,
+            'static': artifact_digest([instruction, cfg]), 'trace': artifact_digest(trace),
+        })
         write(out, 'structure_candidates', bid, structure)
         write(out, 'probe_plan', bid, plan)
         (out / 'observed_graph.dot').write_text(to_dot(structure), encoding='utf-8')

@@ -6,11 +6,18 @@ def digest(x):
     return hashlib.sha256(json.dumps(x, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
 
-def selected_structure_id(structure, binary_id):
+def selected_candidate(structure):
     candidate = next((c for c in structure['candidates'] if c['hub'] == structure['selected_candidate']), None)
     if candidate is None: raise ValueError('D2 has no selected structure candidate')
+    return candidate
+
+
+def selected_structure_id(structure, binary_id):
+    candidate = selected_candidate(structure)
     identity = {'binary_id':binary_id,'candidate':candidate,'rules_enabled':structure.get('rules_enabled')}
-    if structure.get('strategy'): identity['strategy'] = structure['strategy']
+    # The recipe selector and diagnostic sidecar do not change an existing stack capture's identity.
+    if structure.get('strategy') and 'state_carrier' not in candidate and 'd2_composition' not in structure:
+        identity['strategy'] = structure['strategy']
     return digest(identity)
 
 def slot(s):
@@ -64,13 +71,34 @@ def plan_stack_slot(instructions, cfg, candidate, probe_plan):
 
 
 PROBE_PLANNERS = {'stack_slot_v1': plan_stack_slot}
+PLANNER_BY_CARRIER = {'stack_slot': 'stack_slot_v1'}
+
+
+def probe_capability_gap(structure):
+    candidate = selected_candidate(structure)
+    carrier = candidate.get('state_carrier', {'kind': 'stack_slot'})
+    if PLANNER_BY_CARRIER.get(carrier['kind']) in PROBE_PLANNERS:
+        return None
+    return {'carrier': carrier, 'hub': candidate['hub'],
+            'required_capability': 'collect_state_writes_and_route_reads',
+            'registered_carrier_kinds': sorted(kind for kind, planner in PLANNER_BY_CARRIER.items()
+                                               if planner in PROBE_PLANNERS)}
+
+
+class ProbeCapabilityGap(ValueError):
+    def __init__(self, gap):
+        self.gap = gap
+        super().__init__('D3 requires a probe planner for the %s state carrier at %s'
+                         % (gap['carrier']['kind'], gap['hub']))
+
 
 def compile_plan(instructions, cfg, structure, probe_plan, binary_id):
-    candidates = [c for c in structure['candidates'] if c['hub'] == structure['selected_candidate']]
-    if not candidates: raise ValueError('D2 has no selected structure candidate')
-    candidate = candidates[0]
+    candidate = selected_candidate(structure)
+    gap = probe_capability_gap(structure)
+    if gap:
+        raise ProbeCapabilityGap(gap)
     sid = selected_structure_id(structure, binary_id)
-    strategy = 'stack_slot_v1'
+    strategy = PLANNER_BY_CARRIER[candidate.get('state_carrier', {'kind': 'stack_slot'})['kind']]
     sources, probes, unsupported = PROBE_PLANNERS[strategy](instructions, cfg, candidate, probe_plan)
     if not sources: raise ValueError('D3 found no supported state writes: ' + str(unsupported))
     plan={'function':instructions.get('function'), 'binary_id':binary_id,'structure_id':sid,

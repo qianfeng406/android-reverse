@@ -12,9 +12,9 @@ import time
 import uuid
 
 from cli import read
-from discover import CORE_RULES, DEFAULT_RULES
+from discover import CORE_RULES, DEFAULT_RULES, D2_COMPOSITION_VERSION
 from index_trace import d2_summary, graph, ingest, verify_receipt
-from probe import digest
+from probe import digest, probe_capability_gap
 from static_export import function_extent
 from v2_quality import file_hash, read_json, write_report
 
@@ -65,6 +65,8 @@ class Attempt:
         self.args = args
         self.out = args.output.resolve()
         spec = read_json(args.spec)
+        if getattr(args, 'd2_strategy', None):
+            spec['d2_strategy'] = args.d2_strategy
         for key in ('binary', 'disasm', 'd1', 'runner_spec'):
             spec[key] = str((args.spec.resolve().parent/spec[key]).resolve())
         if not spec.get('module') or not spec.get('function'):
@@ -165,6 +167,8 @@ class Attempt:
         self.state['next_action'] = {'stage':reply['decision']['earliest_stage'],
                                     'action':reply['decision']['action'], 'evidence':name,
                                     'proposal':reply['model'].get('proposal')}
+        if 'capability_gap' in reply['decision']:
+            self.state['next_action']['capability_gap'] = reply['decision']['capability_gap']
         self.save()
         return reply
 
@@ -213,12 +217,17 @@ class Attempt:
             self.event('restored_sealed_shard',sha256=snap['sha256'])
         self.cli('stage','--from-stage',1)
         rules = tuple(self.state['rule_sets'][-1] if self.state['rule_sets'] else s.get('rules',DEFAULT_RULES))
+        strategy = s.get('d2_strategy')
+        if 'd2_strategy' in s and (not isinstance(strategy, str) or not strategy):
+            raise ValueError('d2_strategy must name a registered D2 recipe selector')
+        strategy_args = ('--strategy', strategy) if strategy else ()
         while True:
             def discover():
                 self.cli('discover','--trace-index',self.db,'--trace-version',snap['version'],
-                         '--module',s['module'],'--rules',','.join(rules))
+                         '--module',s['module'],'--rules',','.join(rules),*strategy_args)
                 self.cli('stage','--from-stage',2)
-            self.phase(2,digest([snap['summary_sha256'],rules]),['structure_candidates.json','probe_plan.json'],discover)
+            signature = digest([D2_COMPOSITION_VERSION, snap['summary_sha256'], strategy, rules])
+            self.phase(2,signature,['structure_candidates.json','probe_plan.json'],discover)
             reply = self.gate(2)
             if not reply:
                 break
@@ -226,9 +235,16 @@ class Attempt:
             proposal = reply['model'].get('proposal',{})
             if decision['action']=='use_registered_rule':
                 suggested = DEFAULT_RULES
-            elif proposal.get('rule_ids'):
-                suggested = tuple(rule for rule in DEFAULT_RULES if rule in CORE_RULES or rule in proposal['rule_ids'])
+            elif (reply['model']['status'] == 'proposed'
+                  and proposal['next_action'] == 'use_registered_rule' and proposal['rule_ids']):
+                suggested = tuple(rule for rule in DEFAULT_RULES
+                                  if rule in CORE_RULES or rule in proposal['rule_ids'])
             else:
+                if reply['model']['status'] == 'proposed':
+                    self.state['next_action'].update(action='pending', requested_action=proposal['next_action'],
+                                                     reason_code='diagnostic_action_requires_implementation')
+                    self.save()
+                    raise Pending('D2 diagnostic awaits a registered check; see v2_issue_feedback.json')
                 raise Pending('D2 requires '+decision['action']+'; see v2_issue_feedback.json')
             if tuple(suggested)==rules or list(suggested) in self.state['rule_sets'] or len(self.state['rule_sets'])>=3:
                 raise Pending('D2 exhausted distinct registered rule combinations for this evidence')
@@ -236,6 +252,11 @@ class Attempt:
             self.save()
             rules = tuple(suggested)
         self.stage = 3
+        gap = probe_capability_gap(self.artifact('structure_candidates'))
+        if gap:
+            self.gate(3)
+            raise Pending('D3 needs a probe planner for the %s state carrier at %s'
+                          % (gap['carrier']['kind'], gap['hub']))
         self.cli('plan-probes')
 
     def new_capture(self, ordinal):
@@ -438,6 +459,7 @@ def main():
     parser.add_argument('spec',type=Path)
     parser.add_argument('--output',type=Path,required=True)
     parser.add_argument('--d3',type=Path)
+    parser.add_argument('--d2-strategy', help='override the spec D2 recipe selector')
     parser.add_argument('--config',type=Path,default=ROOT/'config/default.toml')
     parser.add_argument('--use-model',action='store_true')
     parser.add_argument('--saved-review',type=Path)

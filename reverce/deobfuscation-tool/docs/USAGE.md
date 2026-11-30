@@ -99,9 +99,18 @@ python -m unittest discover -s deobfuscation-tool -p 'test_*.py' -v
 
 ## D2 结构发现
 
-`discover` 默认使用 `stack_comparison_chain_v1` 结构策略，启用 `fanin,recurrence,routing,state_read,state_write,provenance,side_effect` 七条原子证据规则。`--strategy` 指定结构机制，当前只有这一种已登记；未知策略明确报错。可用 `--rules fanin,routing,state_read,state_write` 为本次运行选择证据子集；缺少图与状态证据时输出 `unresolved`，不会仅凭高频循环认定分发器。规则配置保存在 `structure_candidates.json`，不修改全局变量。`observed_graph.observed_transitions` 的相邻事件只表示观察顺序，`direct_cfg_edge` 保持 `null`，不能据此断言是直接 CFG 边。
+`discover` 默认选择 `shared_return_comparison_chain_v1`，在同一份 D0/D1 上检查共享回流比较链的栈槽与寄存器两种载体。原有七个 `--rules` 开关继续控制证据类别。选择器决定运行哪些完整配方。
 
-首版针对共享回跳与栈状态槽比较链：从多来源汇入点寻找多个回流写入块，再检查其状态槽是否在下游路由区被读取和比较。候选包含状态位置、别名、分发块、执行入口、证据及潜在副作用；`probe_plan` 列出同块内 `CMP/TST → CSEL → 状态写入` 的条件探针。此阶段只输出候选，不证明完整转移和可 patch 性。分层分发、跨块状态更新和复杂 `BR/BLR` 仍待增强。
+| 操作 | 参数 |
+| --- | --- |
+| 默认检查两种载体 | 使用普通 `pipeline_v2.py` 或 `cli.py discover` 命令 |
+| 只启用栈槽配方 | 实验 JSON 填写 `"d2_strategy": "stack_comparison_chain_v1"`，或给流水线加 `--d2-strategy stack_comparison_chain_v1` |
+| 只启用寄存器配方 | 实验 JSON 填写 `"d2_strategy": "register_comparison_chain_v1"` |
+| 单独回放 D2 | 给 `cli.py discover` 加 `--strategy` 与所选配方名。切换实验配置时使用独立输出目录 |
+
+在 `structure_candidates.json` 中先看 `selected_candidate`，再看 `d2_composition.bindings` 的入口、载体和 A–F 角色。六个角色依次对应区域、载体、来源写入、路由消费、执行佐证和反例检查。同一寄存器可能先保存业务数据、再保存状态，使用 `writer_points` 中的写入位置与 `comparison_points` 中的消费位置区分。图中的相邻观察事件只代表执行顺序，实际跳转仍须核对静态 CFG。
+
+在 V2 流水线上，`--use-model` 允许对有证据的未解释路由或会改变采点的歧义进行诊断。核对 `v2_issue_feedback.json` 的 `root_cause`、`action`、`model.status` 和在线调用数。D2 接受候选后，D3 仍需具备该载体的采值规划器。目前栈槽可继续推导；寄存器候选会保留在 D2，D3 输出缺失的能力。结构候选本身只是一项待验证的假设。
 
 可选运行 `python deobfuscation-tool/cli.py discover --output deobfuscation-tool/work/lesson --use-model`，使用本机 Codex CLI 按 `config/default.toml` 发起独立的只读结构提案；长任务可追加 `--model-timeout 240`。提案经引用和函数范围校验后保存为 `model_proposal.json`。模型可在 `checks_requested` 中列出 `rule:<规则名>` 来选择可选规则；图、复现与状态证据所需的五条核心规则始终执行，最终产物记录实际规则。模型不能直接修改 CFG 或探针地址；不加开关时完全离线运行。Codex 退出、超时或输出不合格式会明确失败。在线调用需要本机 CLI 可用及其登录状态；回归测试使用模拟子进程，不依赖实时模型输出。
 
