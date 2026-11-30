@@ -127,6 +127,8 @@ def main():
     a = sub.add_parser('init'); a.add_argument('--binary', required=True); a.add_argument('--output', required=True)
     a = sub.add_parser('import-legacy'); a.add_argument('--binary', required=True); a.add_argument('--log', required=True); a.add_argument('--output', required=True)
     a = sub.add_parser('static'); a.add_argument('--binary', required=True); a.add_argument('--disasm', required=True); a.add_argument('--function', required=True); a.add_argument('--output', required=True)
+    a.add_argument('--function-rva', help='start of a function in a zero-based ELF load image (decimal or hex)')
+    a.add_argument('--function-size', help='size in bytes of the function starting at --function-rva (decimal or hex)')
     a = sub.add_parser('import-capture'); a.add_argument('--binary', required=True); a.add_argument('--module', required=True); a.add_argument('--capture', required=True); a.add_argument('--output', required=True); a.add_argument('--merge', action='store_true')
     a = sub.add_parser('replay'); a.add_argument('--request', required=True); a.add_argument('--saved', required=True); a.add_argument('--output', required=True)
     a = sub.add_parser('discover'); a.add_argument('--output', required=True); a.add_argument('--rules', default=','.join(DEFAULT_RULES)); a.add_argument('--strategy', default='stack_comparison_chain_v1'); a.add_argument('--use-model', action='store_true'); a.add_argument('--model-timeout', type=int, default=120); add_policy_args(a)
@@ -155,8 +157,9 @@ def main():
         bid = digest(args.binary); read(out, 'binary_manifest', bid); write(out, 'raw_trace', bid, legacy(args.log, bid))
     elif args.command == 'static':
         bid = digest(args.binary); read(out, 'binary_manifest', bid)
-        instructions, cfg = export(args.disasm, bid, args.function, args.binary)
-        instructions['source_sha256'] = digest(args.disasm); cfg['source_sha256'] = digest(args.disasm)
+        instructions, cfg = export(args.disasm, bid, args.function, args.binary, args.function_rva, args.function_size)
+        if 'source_sha256' not in instructions:
+            instructions['source_sha256'] = cfg['source_sha256'] = digest(args.disasm)
         write(out, 'instruction_table', bid, instructions); write(out, 'static_cfg', bid, cfg)
     elif args.command == 'import-capture':
         bid = digest(args.binary); read(out, 'binary_manifest', bid)

@@ -15,6 +15,7 @@ from cli import read
 from discover import CORE_RULES, DEFAULT_RULES
 from index_trace import d2_summary, graph, ingest, verify_receipt
 from probe import digest
+from static_export import function_extent
 from v2_quality import file_hash, read_json, write_report
 
 ROOT = Path(__file__).resolve().parent
@@ -68,6 +69,13 @@ class Attempt:
             spec[key] = str((args.spec.resolve().parent/spec[key]).resolve())
         if not spec.get('module') or not spec.get('function'):
             raise ValueError('spec requires module and function')
+        if 'function_rva' in spec or 'function_size' in spec:
+            extent = function_extent(spec.get('function_rva'), spec.get('function_size'))
+            if extent is None:
+                raise ValueError('function_rva and function_size must be supplied together as integers')
+            start, end = extent
+            spec['function_rva'] = hex(start)
+            spec['function_size'] = end - start
         self.spec = spec
         self.bid = file_hash(spec['binary'])
         self.plan = self.out/'compiled_probe_plan.json'
@@ -180,7 +188,8 @@ class Attempt:
         s = self.spec
         def static():
             self.cli('init','--binary',s['binary'])
-            self.cli('static','--binary',s['binary'],'--disasm',s['disasm'],'--function',s['function'])
+            extent = ('--function-rva', s['function_rva'], '--function-size', s['function_size']) if 'function_rva' in s else ()
+            self.cli('static','--binary',s['binary'],'--disasm',s['disasm'],'--function',s['function'],*extent)
             self.cli('stage','--from-stage',0)
         self.phase(0,self.state['attempt_id'],['binary_manifest.json','static_cfg.json','instruction_table.json'],static)
         self.stage = 1

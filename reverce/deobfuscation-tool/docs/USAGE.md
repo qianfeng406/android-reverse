@@ -57,13 +57,28 @@ D0/D1 可为一个 **ARM64 ELF `.so` 中的已知函数**建立静态指令与 C
 | --- | --- |
 | 进程 | 应用已启动，已知 PID，Frida host 能连接该进程 |
 | 目标库 | 目标 `.so` 已加载；提供模块名及本地同版本 `.so` 文件 |
-| 目标函数 | 提供可由 Frida `getExportByName` 找到的导出符号；尚不支持只给地址或自动枚举 APK 内全部函数 |
-| 静态导出 | ELF 有带大小的函数符号，并提供覆盖完整函数的同版 `llvm-objdump` 风格反汇编文本 |
+| 目标函数 | D1 和 D3 可按导出符号 `--symbol` 或已知入口 `--offset` 加字节数 `--function-size` 附加 |
+| 静态导出 | 提供覆盖完整函数的同版 `llvm-objdump` 风格文本。D0 可按带大小的函数符号导出，也可按下文的 RVA 和长度导出 |
 | 采集时机 | 先附加并加载脚本，再触发目标函数调用；当前脚本不会替应用主动调用函数 |
 | 参数与返回 | 首版把第一个参数和返回值按有符号 32 位整数记录，适合 `lesson_score(int32_t)`；其他签名需要扩展采集策略 |
 | 调用结构 | 同一线程的目标函数递归/嵌套调用会报错；跨线程调用按线程和调用 ID 区分 |
 
-采集范围由**函数入口到本次函数返回**决定，当前没有要求用户配置地址范围的 `--size` 参数。Stalker 在此期间跟踪整个执行线程，包括进入其他模块的事件；后续分析才按模块或函数范围筛选。若 `.so` 尚未加载、函数不是导出符号，或 Frida 无法附加进程，当前命令会失败。设备文件与本地 `.so` 的哈希须在采集前自行核对；工具尚未远程读取设备文件来自动核对。
+每次采集从函数入口持续到该次调用返回。D1 可用 `--range-start` 和 `--range-end` 将记录的块起点限定在模块相对的左闭右开区间。越界时采集器会记录边界事件，并保留调用和返回事件。采集前请核对本地与设备 SO 的 SHA-256。
+
+### D0 按 RVA 接入无符号函数
+
+从 IDA 取得函数入口的模块相对偏移（RVA）和完整字节数。在 `pipeline_v2.py` 的实验 JSON 中保留 `function` 作为显示名，加入 `"function_rva": "0x3cf38"` 和 `"function_size": 212`。两个字段须成对填写，接受十进制整数或十六进制字符串。修改范围后应使用新的实验输出目录。
+
+也可以从工具目录单独执行 D0：
+
+```powershell
+python cli.py init --binary libtarget.so --output work/target
+python cli.py static --binary libtarget.so --disasm function.disasm.txt --function sub_3CF38 --function-rva 0x3cf38 --function-size 0xd4 --output work/target
+```
+
+RVA 模式适用于最低加载段虚地址为零的小端 AArch64 ELF64 共享对象。范围须四字节对齐，完全落在有文件内容的可执行加载段内。D0 以带大小的函数符号确认边界。缺少符号时，要求 `.eh_frame` 中有唯一且精确覆盖该范围的展开记录（FDE）。反汇编须逐条覆盖全范围，脚本核对助记符以及文本中附带的机器码，并从 ELF 解码实际操作数。
+
+检查 `instruction_table.json` 或 `static_cfg.json` 的 `data.function_range` 可看到起止 RVA、边界来源和机器码摘要。缺少边界证据时 D0 会报告原因。用同一范围采集 D1 时，将下文命令中的 `--symbol target_function` 替换为 `--offset 0x3cf38 --function-size 0xd4`，需要限制块记录时再加 `--range-start 0x3cf38 --range-end 0x3d00c`。
 
 ## 离线运行与验收
 
@@ -92,7 +107,7 @@ python -m unittest discover -s deobfuscation-tool -p 'test_*.py' -v
 
 ## 对正在运行的应用采集
 
-1. 从目标 APK 或设备取得与运行版本一致的 ARM64 `.so`，确定导出函数名，并准备该函数的完整反汇编文本。对照本地和设备文件的 SHA-256。
+1. 从目标 APK 或设备取得与运行版本一致的 ARM64 `.so`，确定导出函数名或入口 RVA 与长度，准备完整反汇编文本。对照本地和设备文件的 SHA-256。
 2. 启动应用，取得 PID；确认目标库已经加载。启动可连接的 Frida server，或使用环境已有的 Frida 连接方式。在 host 上安装与 server 兼容的 `frida` Python 包。
 3. 在目标函数**下一次调用之前**启动采集命令。这里的 `--device` 是 Frida host 可到达的 server 地址，`--run-id` 是本次采集的唯一标识：
 
@@ -111,14 +126,14 @@ python deobfuscation-tool/cli.py stage --output deobfuscation-tool/work/target -
 
 ## D3 定点采集与 D4 转移推导
 
-先完成上面的 D0–D2 命令。`plan-probes` 从已选结构候选、指令和 CFG 自动补齐入口及状态写入点；`compiled_probe_plan.json` 是采集脚本的精确配置。运行中的目标进程须已加载同版 `.so`，且目标函数是可查到的导出符号。采集进程必须先附加，再触发函数调用：
+先完成上面的 D0–D2 命令。`plan-probes` 从已选结构候选、指令和 CFG 自动补齐入口及状态写入点，写入 `compiled_probe_plan.json`。目标进程加载同版 SO 后，采集器按导出符号或入口 RVA 与长度附加。采集器就绪后再触发函数调用。
 
 ```powershell
 python deobfuscation-tool/cli.py plan-probes --output deobfuscation-tool/work/lesson
 python deobfuscation-tool/host_probe.py --device 127.0.0.1:27042 --pid 1234 --script deobfuscation-tool/collect_probes.js --plan deobfuscation-tool/work/lesson/compiled_probe_plan.json --module libflatten_fla_android.so --symbol lesson_score --run-id probe-1 --output deobfuscation-tool/work/probe-1.jsonl
 ```
 
-`--pid` 是运行中进程的 PID，`--device` 是 Frida host 可达的 server 地址；`--module` 和 `--symbol` 必须对应加载的库和导出函数。`--run-id` 标识这一轮采集；`--output` 必须是尚不存在的 JSONL 路径。采集器一直等待直至进程脱离或按 Ctrl+C 结束。采集结束后再运行：
+`--pid` 是运行中进程的 PID，`--device` 是 Frida host 可达的 server 地址。`--module` 对应已加载的库，无导出符号时可用 `--offset` 和 `--function-size` 指定入口和范围。`--run-id` 标识这一轮采集，`--output` 使用新的 JSONL 路径。采集受调用数、事件数、数据量和时间预算约束。采集结束后再运行：
 
 ```powershell
 python deobfuscation-tool/cli.py import-probes --capture deobfuscation-tool/work/probe-1.jsonl --output deobfuscation-tool/work/lesson
