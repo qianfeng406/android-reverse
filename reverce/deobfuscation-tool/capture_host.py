@@ -240,6 +240,8 @@ def live_main(probe=False):
         parser.add_argument('--plan', required=True)
         parser.add_argument('--structure')
         parser.add_argument('--window-source', type=module_offset, action='append', default=[])
+        parser.add_argument('--runner-wrapper-symbol',
+                            help='exported main-module wrapper that calls the register-plan target once')
     else:
         parser.add_argument('--range-start', type=module_offset)
         parser.add_argument('--range-end', type=module_offset)
@@ -263,6 +265,10 @@ def live_main(probe=False):
     if any(not -(2**31) <= value < 2**31 for value in args.input):
         parser.error('--input requires signed 32-bit integers')
     if probe:
+        if args.runner_wrapper_symbol is not None:
+            if not args.runner_wrapper_symbol or plan.get('strategy') != 'register_v1':
+                parser.error('--runner-wrapper-symbol requires a nonempty export name and a register_v1 plan')
+            options['runner_wrapper_symbol'] = args.runner_wrapper_symbol
         if bool(args.window_source) != bool(args.structure):
             parser.error('--window-source and --structure are required together')
         if args.window_source:

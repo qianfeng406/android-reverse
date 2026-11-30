@@ -2,6 +2,9 @@ import hashlib, json, re
 from bisect import bisect_left, bisect_right
 from pathlib import Path
 
+REGISTER_STRATEGY = 'register_v1'
+REQUIRED_ENTRY_WRITE = 'required_entry_state_write'
+
 def digest(x):
     return hashlib.sha256(json.dumps(x, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
@@ -70,15 +73,24 @@ def plan_stack_slot(instructions, cfg, candidate, probe_plan):
     return sources, probes, unsupported
 
 
-PROBE_PLANNERS = {'stack_slot_v1': plan_stack_slot}
-PLANNER_BY_CARRIER = {'stack_slot': 'stack_slot_v1'}
+def plan_register(instructions, cfg, candidate, probe_plan):
+    from register_probe import plan_register as compile_register_plan
+    return compile_register_plan(instructions, cfg, candidate, probe_plan)
+
+
+PROBE_PLANNERS = {'stack_slot_v1': plan_stack_slot, REGISTER_STRATEGY: plan_register}
+PLANNER_BY_CARRIER = {'stack_slot': 'stack_slot_v1', 'register': REGISTER_STRATEGY}
 
 
 def probe_capability_gap(structure):
     candidate = selected_candidate(structure)
     carrier = candidate.get('state_carrier', {'kind': 'stack_slot'})
     if PLANNER_BY_CARRIER.get(carrier['kind']) in PROBE_PLANNERS:
-        return None
+        if carrier['kind'] != 'register' or (
+            carrier.get('width') == 32 and re.fullmatch(r'w(?:[12]?\d|30)', carrier.get('register', ''))
+            and candidate.get('writer_points') and candidate.get('comparison_points')
+        ):
+            return None
     return {'carrier': carrier, 'hub': candidate['hub'],
             'required_capability': 'collect_state_writes_and_route_reads',
             'registered_carrier_kinds': sorted(kind for kind, planner in PLANNER_BY_CARRIER.items()
@@ -103,6 +115,9 @@ def compile_plan(instructions, cfg, structure, probe_plan, binary_id):
     if not sources: raise ValueError('D3 found no supported state writes: ' + str(unsupported))
     plan={'function':instructions.get('function'), 'binary_id':binary_id,'structure_id':sid,
           'strategy':strategy,'sources':sources,'probes':probes,'unsupported':unsupported}
+    if strategy == REGISTER_STRATEGY:
+        plan['blocks'] = {block['start']: block['end_exclusive'] for block in cfg['blocks']}
+        plan['cfg_id'] = digest(cfg)
     plan['plan_id']=digest(plan)
     return plan
 
@@ -116,6 +131,14 @@ def normalize_probe_capture(path,binary_id,plan,structure,cfg,*,max_bytes=64*102
     groups={}; unpaired=[]; diagnostics=[]; records=[]; router_observations=[]
     if plan.get('binary_id') != binary_id: raise ValueError('plan binary_id mismatch')
     if plan.get('structure_id') != selected_structure_id(structure, binary_id): raise ValueError('plan/D2 structure mismatch')
+    register_capture = plan.get('strategy') == REGISTER_STRATEGY
+    if register_capture:
+        from register_probe import check_register_handoff, normalize_register_invocation
+        from validation import validate
+        validate('compiled_probe_plan', plan, binary_id)
+        if plan['cfg_id'] != digest(cfg): raise ValueError('plan/CFG mismatch')
+        check_register_handoff(plan, selected_candidate(structure), cfg)
+        capture_path = capture_path.resolve()
     consumed=0
     with capture_path.open('rb') as stream:
         for line in iter(lambda: stream.readline(min(1024*1024+1,max_bytes-consumed+1)), b''):
@@ -149,6 +172,16 @@ def normalize_probe_capture(path,binary_id,plan,structure,cfg,*,max_bytes=64*102
         for e in losses:
             diagnostics.append({'capture_id':list(key),'reason':e.get('reason',e['type']),
                                 'event_index':e['event_index'],'last_reliable_event_index':e.get('last_reliable_event_index')})
+        if register_capture:
+            missing = []
+            if gaps: missing.append('event_index_gap')
+            if invalid_boundary: missing.append('invalid_invocation_boundary')
+            if errors: missing.append('capture_error')
+            if losses: missing.append('capture_truncated')
+            results = normalize_register_invocation(key, es, plan, c, cfg, missing, valid_value)
+            for items, group in zip((records, router_observations, unpaired), results):
+                items.extend(group)
+            continue
         blocks=[e for e in es if e['type']=='block']; counts={}
         probe_occurrences={}; reads=[]; read_indices=[]; boundaries=[]
         probe_specs={(p['site'],p['role'],p['source_block']):p for p in plan['probes']}

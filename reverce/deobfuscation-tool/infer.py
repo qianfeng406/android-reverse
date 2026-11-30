@@ -1,7 +1,7 @@
 """Conservative ARM64 state-transition inference for comparison-chain dispatchers."""
 from collections import defaultdict
 import re
-from probe import digest
+from probe import REGISTER_STRATEGY, digest, selected_candidate
 
 
 def const(n, width=32):
@@ -274,9 +274,27 @@ def infer_stack_slot(instructions, cfg, structure, observations, binary_id):
 INFERENCE_STRATEGIES = {'stack_slot_v1': infer_stack_slot}
 
 
+def inference_capability_gap(structure, strategy):
+    if strategy in INFERENCE_STRATEGIES:
+        return None
+    candidate = selected_candidate(structure)
+    return {'strategy': strategy, 'hub': candidate['hub'],
+            'carrier': candidate.get('state_carrier', {'kind': 'stack_slot'}),
+            'required_capability': 'infer_state_transition_rules',
+            'registered_strategies': sorted(INFERENCE_STRATEGIES)}
+
+
+class InferenceCapabilityGap(ValueError):
+    def __init__(self, gap):
+        self.gap = gap
+        super().__init__('D4 requires a transition-rule inferencer for strategy ' + gap['strategy'])
+
+
 def infer_rules(instructions, cfg, structure, observations, binary_id):
     strategy = observations.get('strategy','stack_slot_v1')
     if strategy not in INFERENCE_STRATEGIES:
+        if strategy == REGISTER_STRATEGY:
+            raise InferenceCapabilityGap(inference_capability_gap(structure, strategy))
         metadata = {'function':observations.get('function'),'structure_id':observations.get('structure_id'),
                     'plan_id':observations.get('plan_id'),'binary_id':binary_id,'strategy':strategy}
         return ({**metadata,'rules':[]},

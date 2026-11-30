@@ -57,6 +57,11 @@ def decide_issue(issue):
         if not isinstance(gap, dict) or gap.get('required_capability') != 'collect_state_writes_and_route_reads':
             raise ValueError('D3 capability issue requires the missing probe operation')
         return action('pending', root, capability_gap=gap)
+    if root == 'inference_capability_missing' and stage == 4 and quality == 'complete':
+        gap = issue.get('capability_gap')
+        if not isinstance(gap, dict) or gap.get('required_capability') != 'infer_state_transition_rules':
+            raise ValueError('D4 capability issue requires the missing inference operation')
+        return action('pending', root, capability_gap=gap)
     upstream = issue.get('upstream_issue')
     if upstream is not None:
         if not isinstance(upstream, str) or not upstream.strip() or earliest >= stage:

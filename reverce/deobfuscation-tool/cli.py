@@ -11,7 +11,8 @@ from normalize_capture import normalize
 from model_adapter import ReplayAdapter
 from model_adapter import CodexExecAdapter
 from discover import discover, to_dot, choose_model_rules, DEFAULT_RULES, D2_COMPOSITION_VERSION
-from probe import compile_plan, normalize_probe_capture, selected_structure_id, digest as artifact_digest
+from probe import REGISTER_STRATEGY, compile_plan, normalize_probe_capture, selected_structure_id
+from probe import digest as artifact_digest
 from infer import infer_rules
 from rule_review import build_request as build_rule_review_request, ReplayRuleReviewAdapter, CodexRuleReviewAdapter
 from plan_patch import plan_patches
@@ -275,6 +276,8 @@ def main():
             raise ValueError('D3 observation/plan mismatch')
         if plan['structure_id'] != selected_structure_id(structure, bid):
             raise ValueError('D3 plan/current D2 structure mismatch')
+        if plan.get('strategy') == REGISTER_STRATEGY and plan['cfg_id'] != artifact_digest(cfg):
+            raise ValueError('D3 register plan/CFG mismatch')
         rules, unresolved = infer_rules(instruction, cfg, structure, observations, bid)
         write(out, 'transition_rules', bid, rules)
         write(out, 'unresolved_rules', bid, unresolved)
@@ -390,6 +393,13 @@ def main():
             structure = read(out, 'structure_candidates', bid)['data']
             if plan['structure_id'] != selected_structure_id(structure, bid):
                 raise ValueError('D3 plan/current D2 structure mismatch')
+            if plan.get('strategy') == REGISTER_STRATEGY:
+                cfg = read(out, 'static_cfg', bid)['data']
+                if plan['cfg_id'] != artifact_digest(cfg):
+                    raise ValueError('D3 register plan/CFG mismatch')
+                replayed = normalize_probe_capture(observed['capture_source']['path'], bid, plan, structure, cfg)
+                if replayed != observed:
+                    raise ValueError('D3 register observations differ from the recorded capture')
         if args.from_stage == 4:
             rules = artifacts['transition_rules']['data']
             unresolved = artifacts['unresolved_rules']['data']

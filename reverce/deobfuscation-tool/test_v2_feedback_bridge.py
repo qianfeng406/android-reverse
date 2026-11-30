@@ -81,7 +81,7 @@ class FeedbackBridgeTest(unittest.TestCase):
         observed['plan_id'] = 'stale'
         self.assert_action(3, 'refresh_inputs')
 
-    def test_register_handoff_records_missing_d3_probe_capability(self):
+    def test_register_handoff_records_a_missing_d3_planner_if_unregistered(self):
         candidate = self.structure['candidates'][0]
         candidate.pop('state_slot')
         candidate['state_carrier'] = {'kind': 'register', 'register': 'w17', 'width': 32}
@@ -89,14 +89,15 @@ class FeedbackBridgeTest(unittest.TestCase):
                                             'exhausted': True, 'diagnostic_regions': []}
         (self.out/'compiled_probe_plan.json').unlink()
         self.assertIsNone(issue_for(self.out, 2))
-        issue = self.assert_action(3, 'pending')
-        self.assertEqual(issue['earliest_stage'], 3)
-        self.assertEqual(issue['root_cause'], 'probe_capability_missing')
-        self.assertEqual(issue['capability_gap']['carrier'], candidate['state_carrier'])
-        self.assertEqual(decide_issue(issue)['capability_gap'], issue['capability_gap'])
-        with self.assertRaises(ProbeCapabilityGap):
-            compile_plan(self.data['instruction_table'], self.data['static_cfg'], self.structure,
-                         self.data['probe_plan'], self.bid)
+        with patch.dict('probe.PLANNER_BY_CARRIER', {'stack_slot': 'stack_slot_v1'}, clear=True):
+            issue = self.assert_action(3, 'pending')
+            self.assertEqual(issue['earliest_stage'], 3)
+            self.assertEqual(issue['root_cause'], 'probe_capability_missing')
+            self.assertEqual(issue['capability_gap']['carrier'], candidate['state_carrier'])
+            self.assertEqual(decide_issue(issue)['capability_gap'], issue['capability_gap'])
+            with self.assertRaises(ProbeCapabilityGap):
+                compile_plan(self.data['instruction_table'], self.data['static_cfg'], self.structure,
+                             self.data['probe_plan'], self.bid)
 
     def test_corrupt_register_handoff_cannot_select_a_planner(self):
         from test_d2_composition import register_router, run_d2

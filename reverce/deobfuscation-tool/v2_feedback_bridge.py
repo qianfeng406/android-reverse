@@ -5,8 +5,10 @@ import re
 from cli import read
 from cleanup_analysis import KNOWN
 from discover import DEFAULT_RULES
+from infer import inference_capability_gap
 from model_policy import real_behavior_difference
-from probe import digest, probe_capability_gap, selected_structure_id
+from probe import REGISTER_STRATEGY, digest, probe_capability_gap, selected_structure_id
+from register_probe import REQUIRED_ENTRY_WRITE
 from v2_quality import file_hash, read_json
 
 STAGES = {'instruction_table': 0, 'static_cfg': 0, 'structure_candidates': 2,
@@ -102,12 +104,30 @@ def issue_for(out, stage):
         if (compiled['structure_id'] != selected_structure_id(structure, bid)
                 or structure['selected_candidate'] != probes['candidate_hub']):
             raise StageArtifactError('compiled_probe_plan', True, 'current D2 differs from compiled D3')
+        if compiled.get('strategy') == REGISTER_STRATEGY and compiled['cfg_id'] != digest(get('static_cfg')):
+            raise StageArtifactError('compiled_probe_plan', True, 'current CFG differs from compiled D3')
         return compiled
 
     def check_observations(compiled, observed):
         if (any(compiled[key] != observed[key] for key in ('plan_id', 'structure_id', 'function'))
                 or compiled.get('strategy', 'stack_slot_v1') != observed.get('strategy', 'stack_slot_v1')):
             raise StageArtifactError('transition_observations', True, 'D3 observations differ from compiled plan')
+
+    def entry_write_issue(observed):
+        if observed.get('strategy') != REGISTER_STRATEGY:
+            return None
+        records = [row for row in observed['records'] if REQUIRED_ENTRY_WRITE in row['quality']['missing']]
+        if not records:
+            return None
+        evidence = {'d3:entry_write': {
+            'plan_id': observed['plan_id'], 'capture_source': observed['capture_source'],
+            'missing_count': len(records), 'complete_count': len(complete_records(observed)),
+            'occurrences': [{'origin': row['origin'], 'site': row['transfer']['site']} for row in records[:4]],
+        }}
+        return make('entry_write_unobserved', evidence, earliest=3, quality='entry_write_unobserved',
+                    sources=[row['origin']['source_block'] for row in records], options=[option(
+                        'recollect', 'Start Stalker at a controlled caller before it invokes the unhooked '
+                        'target and collect the after-write sample at the original entry definition.')])
 
     def direct_route_facts(row, *, paired=False):
         compare = row['comparison_points'][:2 if paired else 4]
@@ -238,27 +258,46 @@ def issue_for(out, stage):
         observed = get('transition_observations') if (out/'transition_observations.json').is_file() else None
         if observed is not None:
             check_observations(compiled, observed)
+            entry_issue = entry_write_issue(observed)
+            if entry_issue:
+                return entry_issue
             if not complete_records(observed):
                 evidence = {'artifact:transition_observations': {
                     'diagnostics': observed['diagnostics'][:6], 'unpaired_count': len(observed['unpaired_events']),
-                    'complete_count': len(complete_records(observed))}}
+                    'complete_count': 0}}
                 return make('invalid_probe_windows', evidence, quality='lost_events')
+        strategy = compiled.get('strategy', 'stack_slot_v1')
         unsupported = compiled.get('unsupported', [])
-        if unsupported:
+        if unsupported and (observed is not None or strategy != REGISTER_STRATEGY):
             sources = source_rows(unsupported)
             evidence = {'artifact:compiled_probe_plan': {'plan_id': compiled['plan_id'], 'unsupported': unsupported[:8]},
                         'd3:structure': {'hub': structure['selected_candidate'], 'structure_id': compiled['structure_id']}}
             return make('unsupported_probe', slice_for(sources, unsupported[:8], evidence), sources=sources,
-                        tried=[compiled.get('strategy', 'stack_slot_v1')], exhausted=True)
+                        tried=[strategy], exhausted=True)
         if observed is None:
-            evidence = {'artifact:compiled_probe_plan': {'plan_id': compiled['plan_id']}}
+            evidence = {'artifact:compiled_probe_plan': {'plan_id': compiled['plan_id'], 'strategy': strategy,
+                        'hub': structure['selected_candidate']}}
             return make('probe_capture_required', evidence,
-                        options=[option('recollect', 'Collect same-occurrence condition and route observations.')])
+                        options=[option('recollect', 'Collect same-occurrence state and route observations.')])
         return None
 
     def issue_d4(structure):
         compiled, observed = check_d3(structure), get('transition_observations')
         check_observations(compiled, observed)
+        entry_issue = entry_write_issue(observed)
+        if entry_issue:
+            return entry_issue
+        gap = inference_capability_gap(structure, observed.get('strategy', 'stack_slot_v1'))
+        if gap:
+            records = complete_records(observed)
+            evidence = {'artifact:transition_observations': {'plan_id': observed['plan_id'],
+                        'structure_id': observed['structure_id'], 'capture_source': observed['capture_source'],
+                        'complete_count': len(records)}}
+            if not records:
+                return make('incomplete_rule_observations', evidence, earliest=3, quality='lost_events')
+            evidence['d4:inference_capability'] = gap
+            return make('inference_capability_missing', evidence, sources=[gap['hub']],
+                        affects=False, exhausted=True, capability_gap=gap)
         rules, unresolved = get('transition_rules'), get('unresolved_rules')
         d4_names = ('instruction_table', 'static_cfg', 'structure_candidates', 'transition_observations')
         if (any(rules[key] != unresolved[key] or rules[key] != observed[key]

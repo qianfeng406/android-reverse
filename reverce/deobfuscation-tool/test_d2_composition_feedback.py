@@ -110,10 +110,13 @@ class D2CompositionFeedbackTest(unittest.TestCase):
         changed = self.discover(register_router(base=0x10c0), *selector)
         self.assertNotEqual(changed['evidence_version'], issue['evidence_version'])
         self.assertIsNone(self.discover(sample))
+        with patch.object(sys, 'argv', ['cli.py', 'plan-probes', '--output', str(self.out)]):
+            cli.main()
         gap = issue_for(self.out, 3)
-        self.assertEqual(gap['root_cause'], 'probe_capability_missing')
-        self.assertEqual(decide_issue(gap)['action'], 'pending')
-        self.assertFalse((self.out / 'compiled_probe_plan.json').exists())
+        self.assertEqual(gap['root_cause'], 'probe_capture_required')
+        self.assertEqual(decide_issue(gap)['action'], 'recollect')
+        compiled = cli.read(self.out, 'compiled_probe_plan', BINARY_ID)['data']
+        self.assertEqual(compiled['strategy'], 'register_v1')
 
 
 if __name__ == '__main__':

@@ -13,12 +13,14 @@ import uuid
 
 from cli import read
 from discover import CORE_RULES, DEFAULT_RULES, D2_COMPOSITION_VERSION
+from infer import InferenceCapabilityGap, inference_capability_gap
 from index_trace import d2_summary, graph, ingest, verify_receipt
-from probe import digest, probe_capability_gap
+from probe import REGISTER_STRATEGY, digest, probe_capability_gap
 from static_export import function_extent
 from v2_quality import file_hash, read_json, write_report
 
 ROOT = Path(__file__).resolve().parent
+REGISTER_NORMALIZATION_VERSION = 2
 
 
 class Pending(Exception):
@@ -165,7 +167,8 @@ class Attempt:
         self.event('feedback', issue=name, result='feedback-'+name,
                    action_selected=reply['decision']['action'], model=reply['model']['status'])
         self.state['next_action'] = {'stage':reply['decision']['earliest_stage'],
-                                    'action':reply['decision']['action'], 'evidence':name,
+                                    'action':reply['decision']['action'], 'reason_code':reply['decision']['reason_code'],
+                                    'evidence':name,
                                     'proposal':reply['model'].get('proposal')}
         if 'capability_gap' in reply['decision']:
             self.state['next_action']['capability_gap'] = reply['decision']['capability_gap']
@@ -323,13 +326,22 @@ class Attempt:
                     'script_budget_remaining':1,'evidence_refs':['capture:summary'],
                     'evidence':{'capture:summary':gap},'evidence_version':digest(gap)})
                 raise Pending('D3 needs a new capture containing a complete source occurrence')
-            self.cli('stage','--from-stage',3)
+            # Register import already replays the bounded capture against the current CFG.
+            if plan.get('strategy') != REGISTER_STRATEGY:
+                self.cli('stage','--from-stage',3)
             if self.artifact('transition_observations')['capture_source']['sha256'] != source_hash:
                 raise ValueError('D3 evidence changed during normalization')
             self.state['d3_sha256'] = source_hash
-        self.phase(3,digest([plan['plan_id'],source_hash]),
+        dependencies = [plan['plan_id'], source_hash]
+        if plan.get('strategy') == REGISTER_STRATEGY:
+            dependencies.append(REGISTER_NORMALIZATION_VERSION)
+        self.phase(3,digest(dependencies),
                    ['compiled_probe_plan.json','transition_observations.json'],observations)
         self.check_issue(3)
+        gap = inference_capability_gap(self.artifact('structure_candidates'), plan.get('strategy', 'stack_slot_v1'))
+        if gap:
+            self.gate(4)
+            raise InferenceCapabilityGap(gap)
         self.phase(4,file_hash(self.out/'transition_observations.json'),
                    ['transition_rules.json','unresolved_rules.json'],lambda:self.cli('infer'))
         self.cli('stage','--from-stage',4)

@@ -1,12 +1,17 @@
 """Structural checks for version 1 artifacts."""
 import re
-from probe import digest
+from probe import REGISTER_STRATEGY, REQUIRED_ENTRY_WRITE, digest, valid_value
 
 def validate(kind, data, binary_id):
     def require(ok, message):
         if not ok: raise ValueError('invalid %s: %s' % (kind, message))
     def offset(value): return isinstance(value, str) and re.fullmatch(r'0x[0-9a-f]+', value) is not None
     def refs(value): return isinstance(value, list) and bool(value) and all(isinstance(x,str) and x for x in value)
+    def carrier_register(value): return isinstance(value, str) and re.fullmatch(r'w(?:[12]?\d|30)', value) is not None
+    def context_register(value): return isinstance(value, str) and re.fullmatch(r'(?:[wx](?:[12]?\d|30)|w?sp)', value) is not None
+    def context_value(register, value):
+        return (context_register(register) and valid_value(value) and type(value['width']) is int
+                and value['width'] == (32 if register.startswith('w') else 64))
     require(isinstance(data, dict), 'data')
     if kind == 'binary_manifest':
         require(data.get('sha256') == binary_id and isinstance(data.get('filename'),str) and bool(data['filename']), 'manifest')
@@ -163,16 +168,57 @@ def validate(kind, data, binary_id):
         require(data.get('binary_id') == binary_id and isinstance(data.get('function'),str), 'identity')
         require(all(re.fullmatch(r'[0-9a-f]{64}',data.get(k,'')) for k in ('structure_id','plan_id')), 'plan hashes')
         require(data['plan_id'] == digest({k:v for k,v in data.items() if k != 'plan_id'}), 'plan content hash')
-        require(data.get('strategy') in (None,'stack_slot_v1') and isinstance(data.get('unsupported'),list), 'strategy')
+        require(data.get('strategy') in (None,'stack_slot_v1',REGISTER_STRATEGY) and isinstance(data.get('unsupported'),list), 'strategy')
         require(isinstance(data.get('sources'),list) and bool(data['sources']) and isinstance(data.get('probes'),list) and bool(data['probes']), 'plan entries')
         for source in data['sources']:
             require(isinstance(source,dict) and offset(source.get('source_block')) and offset(source.get('transfer_site')) and isinstance(source.get('location'),str), 'source')
         require(len({x['source_block'] for x in data['sources']}) == len(data['sources']), 'duplicate source block')
         for probe in data['probes']:
             require(isinstance(probe,dict) and offset(probe.get('site')) and probe.get('role') in ('state_write','decision','dispatcher_read') and isinstance(probe.get('registers'),list), 'probe')
+        if data.get('strategy') == REGISTER_STRATEGY:
+            blocks = data.get('blocks')
+            require(isinstance(data.get('cfg_id'), str) and re.fullmatch(r'[0-9a-f]{64}', data['cfg_id'])
+                    and isinstance(blocks, dict) and bool(blocks)
+                    and all(offset(start) and offset(end) and int(start, 16) < int(end, 16)
+                            for start, end in blocks.items()), 'register CFG identity')
+            sources = {source['source_block']: source for source in data['sources']}
+            for start, source in sources.items():
+                path = source.get('path')
+                require(carrier_register(source.get('register')) and source.get('width') == 32
+                        and source.get('register') == source['location']
+                        and isinstance(source.get('entry'), bool) and source.get('decision_site') is None
+                        and isinstance(path, list) and len(path) >= 2 and path[0] == start
+                        and all(offset(block) and block in blocks for block in path)
+                        and len(path) == len(set(path)) and source.get('end_exclusive') == blocks[start],
+                        'register source')
+            writes, reads = set(), set()
+            for probe in data['probes']:
+                owner, source, site = probe.get('block'), probe.get('source_block'), probe['site']
+                register, regs = probe.get('location'), probe['registers']
+                require(offset(owner) and owner in blocks and int(owner, 16) <= int(site, 16) < int(blocks[owner], 16)
+                        and carrier_register(register) and probe.get('width') == 32
+                        and all(context_register(reg) for reg in regs)
+                        and len(regs) == len(set(regs)) and register in regs, 'register probe position or context')
+                if probe['role'] == 'state_write':
+                    require(offset(source) and source in sources and source not in writes and probe.get('phase') == 'after'
+                            and sources[source]['transfer_site'] == site and sources[source]['register'] == register
+                            and owner in sources[source]['path'][:-1] and regs == [register], 'register write probe')
+                    writes.add(source)
+                else:
+                    branch, condition, operands = probe.get('branch_at'), probe.get('condition'), probe.get('operands')
+                    require(probe['role'] == 'dispatcher_read' and probe.get('phase') == 'before'
+                            and 'source_block' in probe and source is None and site not in reads
+                            and probe.get('mnemonic') in ('cmp', 'cmn', 'tst', 'subs', 'adds', 'ands')
+                            and isinstance(condition, str) and re.fullmatch(r'b\.[a-z]{2}', condition)
+                            and offset(branch) and int(site, 16) < int(branch, 16) == int(blocks[owner], 16) - 4
+                            and isinstance(operands, list) and all(isinstance(arg, str) for arg in operands)
+                            and regs == list(dict.fromkeys(arg for arg in operands if context_register(arg))),
+                            'register dispatcher probe')
+                    reads.add(site)
+            require(writes == sources.keys() and reads, 'register probes cover every planned source and route')
     elif kind == 'transition_observations':
         require(isinstance(data.get('function'),str) and isinstance(data.get('capture_ids'),list) and isinstance(data.get('records'),list) and isinstance(data.get('unpaired_events'),list) and isinstance(data.get('diagnostics'),list), 'observation')
-        require(data.get('strategy','stack_slot_v1') == 'stack_slot_v1', 'strategy')
+        require(data.get('strategy','stack_slot_v1') in ('stack_slot_v1',REGISTER_STRATEGY), 'strategy')
         require(all(re.fullmatch(r'[0-9a-f]{64}',data.get(k,'')) for k in ('structure_id','plan_id')), 'observation hashes')
         require(isinstance(data.get('capture_source'),dict) and isinstance(data['capture_source'].get('path'),str) and re.fullmatch(r'[0-9a-f]{64}',data['capture_source'].get('sha256','')), 'capture source')
         require(isinstance(data.get('router_observations'),list), 'router observations')
@@ -186,6 +232,50 @@ def validate(kind, data, binary_id):
             require(isinstance(record.get('transfer'),dict) and record['transfer'].get('kind') in ('state_write','direct_branch','indirect_branch','call_return_target','unknown'), 'transfer')
             require(isinstance(record.get('route'),dict) and isinstance(record.get('quality'),dict) and isinstance(record.get('evidence'),list), 'route/quality/evidence')
             require(isinstance(record['quality'].get('complete'),bool) and isinstance(record['quality'].get('missing'),list) and isinstance(record['quality'].get('ambiguous'),bool), 'quality')
+            if data.get('strategy') == REGISTER_STRATEGY:
+                transfer, route, quality = record['transfer'], record['route'], record['quality']
+                register, value = transfer.get('location'), transfer.get('value')
+                origin = record['origin']
+                require(type(origin.get('source_ordinal')) is int and origin['source_ordinal'] > 0
+                        and refs(record['evidence']),
+                        'register source occurrence')
+                if origin.get('block_event_ref') is None:
+                    invocation_ref = origin.get('invocation_event_ref')
+                    require(origin['source_ordinal'] == 1 and isinstance(invocation_ref, str)
+                            and invocation_ref.startswith('enter:') and invocation_ref in record['evidence']
+                            and value is None and not quality['complete'] and not quality['ambiguous']
+                            and route.get('target_status') == 'unresolved'
+                            and all(route.get(field) is None for field in (
+                                'immediate_successor', 'eventual_target', 'target_event_ref'))
+                            and route.get('path_refs') == [] and route.get('dispatch_reads') == []
+                            and REQUIRED_ENTRY_WRITE in quality['missing'], 'missing register entry occurrence')
+                else:
+                    require(isinstance(origin['block_event_ref'], str), 'register source block ref')
+                require(transfer['kind'] == 'state_write' and transfer.get('phase') == 'after'
+                        and offset(transfer.get('site')) and carrier_register(register)
+                        and (value is None or context_value(register, value)), 'register transfer')
+                reads = route.get('dispatch_reads')
+                require(isinstance(reads, list) and isinstance(route.get('path_refs'), list)
+                        and all(isinstance(ref, str) for ref in route['path_refs'])
+                        and (route.get('eventual_target') is None or offset(route['eventual_target']))
+                        and route.get('target_status') in ('observed_candidate_boundary', 'unresolved',
+                                                           'unmapped_block', 'foreign_module'), 'register route')
+                for read in reads:
+                    require(isinstance(read, dict) and offset(read.get('site')) and offset(read.get('block'))
+                            and read.get('phase') == 'before' and read.get('location') == register
+                            and isinstance(read.get('event_ref'), str) and isinstance(read.get('values'), dict)
+                            and read.get('value') == read['values'].get(register)
+                            and all(context_value(name, item) for name, item in read['values'].items()),
+                            'register dispatcher observation')
+                if quality['complete']:
+                    require(not quality['missing'] and not quality['ambiguous'] and value is not None and reads
+                            and route.get('target_status') == 'observed_candidate_boundary'
+                            and offset(route.get('eventual_target'))
+                            and isinstance(route.get('target_event_ref'), str)
+                            and route['target_event_ref'] in record['evidence']
+                            and all(read.get('value') is not None
+                                    and int(read['value']['hex'], 16) == int(value['hex'], 16) for read in reads),
+                            'complete record requires corroborating register observations')
     elif kind == 'transition_rules':
         require(isinstance(data.get('function'),str) and isinstance(data.get('rules'),list), 'rules')
         require(isinstance(data.get('strategy','stack_slot_v1'),str), 'strategy')
