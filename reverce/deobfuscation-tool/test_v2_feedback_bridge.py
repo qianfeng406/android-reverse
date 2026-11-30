@@ -1,0 +1,96 @@
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from discover import DEFAULT_RULES
+from probe import digest, selected_structure_id
+from v2_feedback_bridge import issue_for
+from v2_quality import feedback_request
+from v2_stage_policy import decide_issue
+
+
+class FeedbackBridgeTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.out = Path(directory.name)
+        self.bid = '1'*64
+        hub = {'hub': '0x10', 'state_slot': 'sp+0xc', 'state_writers': ['0x20', '0x30'],
+               'comparison_blocks': ['0x10'], 'fan_in': 2, 'counterexamples': []}
+        self.structure = {'rules_enabled': list(DEFAULT_RULES), 'candidates': [hub],
+                          'selected_candidate': '0x10', 'observed_graph': {'observed_transitions': []}}
+        proof_id = {'structure_id': selected_structure_id(self.structure, self.bid),
+                    'plan_id': 'local', 'function': 'fixture'}
+        self.data = {
+            'binary_manifest': {},
+            'structure_candidates': self.structure,
+            'probe_plan': {'candidate_hub': hub['hub']},
+            'instruction_table': {'function': 'fixture','source_sha256': 'source', 'instructions': [
+                {'module_offset': '0x20', 'mnemonic': 'tst', 'operands': 'w1, w2'}]},
+            'static_cfg': {'function': 'fixture','source_sha256': 'source', 'blocks': [
+                {'start': '0x20', 'end_exclusive': '0x24', 'successors': []}]},
+            'compiled_probe_plan': dict(proof_id, unsupported=[]),
+            'transition_observations': dict(proof_id, diagnostics=[], unpaired_events=[], records=[
+                {'id': 'witness', 'quality': {'complete': True},
+                 'origin': {'source_block': '0x20'}, 'route': {'eventual_target': '0x30'}}]),
+        }
+        for key in self.data:
+            (self.out/(key+'.json')).touch()
+        mocked = patch('v2_feedback_bridge.read', side_effect=lambda _, key, *args:
+                       {'data': self.data[key], 'binary_id': self.bid})
+        mocked.start()
+        self.addCleanup(mocked.stop)
+
+    def add_inference(self, rows):
+        names = ('instruction_table', 'static_cfg', 'structure_candidates', 'transition_observations')
+        proof = {k: self.data['compiled_probe_plan'][k] for k in ('plan_id','structure_id','function')}
+        proof['input_hashes'] = {key: digest(self.data[key]) for key in names}
+        self.data['transition_rules'] = dict(proof, rules=[])
+        self.data['unresolved_rules'] = dict(proof, unresolved=rows)
+
+    def assert_action(self, stage, action):
+        issue = issue_for(self.out, stage)
+        self.assertEqual(decide_issue(issue)['action'], action)
+        return issue
+
+    def test_supported_structure_has_no_diagnostic(self):
+        self.assertIsNone(issue_for(self.out, 2))
+        self.structure['rules_enabled'].remove('provenance')
+        self.assertIsNone(issue_for(self.out, 2))
+        self.structure['rules_enabled'].append('provenance')
+        self.structure['candidates'] = []
+        self.structure['selected_candidate'] = None
+        self.assert_action(2, 'pending')
+        self.structure['rules_enabled'].remove('fanin')
+        issue = self.assert_action(2, 'use_registered_rule')
+        self.assertEqual(issue['evidence']['d2:registered_options'], ['fanin'])
+
+    def test_probe_quality_before_semantics(self):
+        self.assertIsNone(issue_for(self.out, 3))
+        self.data['compiled_probe_plan']['unsupported'] = [
+            {'source_block': '0x20', 'reason': 'state_write_count', 'sites': ['0x20']}]
+        issue = self.assert_action(3, 'diagnose')
+        request = feedback_request(issue, decide_issue(issue), self.bid)
+        self.assertEqual(request['available_probe_sites'], ['0x20'])
+        observed = self.data['transition_observations']
+        observed['records'][0]['quality']['complete'] = False
+        self.assert_action(3, 'recollect')
+        observed['plan_id'] = 'stale'
+        self.assert_action(3, 'refresh_inputs')
+
+    def test_inference_conflict_requires_retest_and_downstream_reuses_problem(self):
+        row = {'source_block': '0x20', 'reason': 'observation_conflict', 'observation_id': 'witness'}
+        self.add_inference([row])
+        self.assert_action(4, 'recollect')
+        row['reason'] = 'unsupported_instruction:0x20:tst'
+        upstream = self.assert_action(4, 'diagnose')
+        names = ('instruction_table', 'static_cfg', 'structure_candidates', 'transition_rules')
+        self.data['patch_plan'] = {'plan_id': 'local', 'unresolved': [row],
+                                   'input_hashes': {key: digest(self.data[key]) for key in names}}
+        downstream = self.assert_action(5, 'reuse_issue')
+        self.assertEqual(downstream['upstream_issue'], upstream['evidence_version'])
+
+
+if __name__ == '__main__':
+    unittest.main()

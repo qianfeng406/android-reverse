@@ -1,4 +1,5 @@
 import hashlib, os, tempfile, subprocess, re
+import json
 from pathlib import Path
 from io import BytesIO
 from elftools.elf.elffile import ELFFile
@@ -178,8 +179,65 @@ def apply_plan(binary_path, plan, output_path, instruction_table, cfg, structure
         if os.path.exists(tmp): os.unlink(tmp)
     return {'original_sha256':original_hash,'patched_sha256':sha(buf),'patched_instruction_table':{'function':plan['function'],'instructions':newitems},'patched_cfg':newcfg,'reachable_graph':reachable_graph,'display_graph':display_graph,'static_checks':{'patch_count':len(patches),'cleanup_patch_count':len(cleanup_patches),'before_cleanup':before_cleanup,'after_cleanup':after_cleanup,'reachable_dispatcher_blocks':reachable},'rollback_ok':rollback,'repaired_binary_path':str(out)}
 
+def observable_fields(runner_spec):
+    fields = runner_spec.get('observable_fields', [])
+    if (not isinstance(fields, list)
+            or any(not isinstance(field, str) or not field.strip() or '\n' in field or '\r' in field
+                   for field in fields)
+            or len(set(fields)) != len(fields)):
+        raise ValueError('observable_fields must be a list of unique nonempty JSON keys')
+    return fields
+
+
+def observable_output(stdout):
+    if not isinstance(stdout, str):
+        return {}, 'unreadable_stdout'
+    records = [line.partition(':')[2].strip() for line in stdout.splitlines() if line.startswith('OBSERVABLES:')]
+    if len(records) != 1:
+        return {}, 'missing_record' if not records else 'duplicate_records'
+
+    def unique_keys(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError('duplicate JSON keys')
+        return result
+
+    try:
+        result = json.loads(records[0], object_pairs_hook=unique_keys)
+        if not isinstance(result, dict):
+            raise ValueError('expected one JSON object')
+        json.dumps(result, allow_nan=False)
+    except (ValueError, RecursionError):
+        return {}, 'invalid_json_object'
+    return result, None
+
+
+def compare_observables(original_stdout, patched_stdout, fields):
+    original, original_error = observable_output(original_stdout)
+    patched, patched_error = observable_output(patched_stdout)
+    results = {}
+    for field in fields:
+        evidence = {}
+        if field in original:
+            evidence['original'] = original[field]
+        if field in patched:
+            evidence['patched'] = patched[field]
+        if len(evidence) < 2:
+            status = 'unknown'
+        else:
+            value_original = json.dumps(original[field], sort_keys=True, allow_nan=False)
+            value_patched = json.dumps(patched[field], sort_keys=True, allow_nan=False)
+            status = 'match' if value_original == value_patched else 'different'
+        results[field] = dict(evidence, status=status)
+    statuses = {row['status'] for row in results.values()}
+    status = 'different' if 'different' in statuses else 'unknown' if 'unknown' in statuses else 'match'
+    return {'status': status, 'fields': results,
+            'record_errors': {'original': original_error, 'patched': patched_error}}
+
+
 def verify_behavior(runner_spec, original_path, patched_path):
     if not runner_spec or not runner_spec.get('command') or not runner_spec.get('inputs'): return {'status':'not_run','reason':'runner or inputs unavailable','cases':[]}
+    fields = observable_fields(runner_spec)
     cases=[]
     try:
         for value in runner_spec['inputs']:
@@ -190,6 +248,19 @@ def verify_behavior(runner_spec, original_path, patched_path):
                 matches=re.findall(r'^RESULT:\s*(-?\d+)\s*$',p.stdout,re.MULTILINE)
                 results.append({'return_value':int(matches[0]) if len(matches)==1 else None,'exit_code':p.returncode,'stderr':p.stderr,'stdout':p.stdout})
             valid=all(x['exit_code']==0 and x['return_value'] is not None for x in results)
-            cases.append({'input':value,'original':results[0],'patched':results[1],'match':valid and all(results[0][k]==results[1][k] for k in ('return_value','exit_code','stderr'))})
+            original, patched = results
+            case = {'input': value, 'original': original, 'patched': patched,
+                    'match': valid and all(original[key] == patched[key]
+                                           for key in ('return_value', 'exit_code', 'stderr'))}
+            if fields:
+                comparison = compare_observables(original['stdout'], patched['stdout'], fields)
+                case['observable_comparison'] = comparison
+                case['match'] = case['match'] and comparison['status'] == 'match'
+            cases.append(case)
+    except UnicodeError:
+        if not fields:
+            raise
+        return {'status': 'not_run', 'reason': 'observable runner output is unreadable',
+                'cases': cases, 'runner_spec': runner_spec}
     except (OSError, subprocess.TimeoutExpired) as exc: return {'status':'not_run','reason':str(exc),'cases':cases,'runner_spec':runner_spec}
     return {'status':'passed' if all(c['match'] for c in cases) else 'failed','cases':cases,'runner_spec':runner_spec}

@@ -1,5 +1,51 @@
 import sys, unittest
 from apply_verify import verify_behavior
+from model_policy import real_behavior_difference
+
+
+class ObservableChecksTest(unittest.TestCase):
+    def run_outputs(self, left, right, fields=None):
+        script = ('import sys; print("RESULT:1"); '
+                  'sys.stdout.write(%r if sys.argv[1]=="original" else %r)' % (left, right))
+        spec = {'command': [sys.executable, '-c', script, '{binary}'], 'inputs': [1]}
+        if fields is not None:
+            spec['observable_fields'] = fields
+        return verify_behavior(spec, 'original', 'patched')
+
+    def test_observable_whitelist_and_legacy_result(self):
+        left = 'OBSERVABLES: {"state":{"first":0,"second":null},"ignore":10}\n'
+        right = 'OBSERVABLES: {"state":{"second":null,"first":0},"ignore":11}\n'
+        old = self.run_outputs(left, right)
+        self.assertEqual(old['status'], 'passed')
+        self.assertEqual(set(old['cases'][0]), {'input', 'original', 'patched', 'match'})
+        compared = self.run_outputs(left, right, ['state'])
+        self.assertEqual(compared['status'], 'passed')
+        checks = compared['cases'][0]['observable_comparison']
+        self.assertEqual(checks['status'], 'match')
+        self.assertEqual(list(checks['fields']), ['state'])
+
+    def test_missing_unreadable_and_asymmetric_measurements(self):
+        valid = 'OBSERVABLES: {"state":null}\n'
+        invalid = ['', 'OBSERVABLES: {"missing":null}\n', 'OBSERVABLES: not-json\n',
+                   'OBSERVABLES: {"state":3,"state":4}\n', valid+valid]
+        for output in invalid:
+            with self.subTest(output=output):
+                reported = self.run_outputs(output, valid, ['state'])
+                case = reported['cases'][0]
+                self.assertEqual(reported['status'], 'failed')
+                self.assertFalse(case['match'])
+                self.assertFalse(real_behavior_difference(case))
+                self.assertEqual(case['observable_comparison']['fields']['state'],
+                                 {'status': 'unknown', 'patched': None})
+
+    def test_known_observable_difference_is_a_behavior_difference(self):
+        result = self.run_outputs('OBSERVABLES: {"state":true}\n',
+                                  'OBSERVABLES: {"state":1}\n', ['state'])
+        case = result['cases'][0]
+        self.assertEqual(result['status'], 'failed')
+        self.assertEqual(case['original']['return_value'], case['patched']['return_value'])
+        self.assertEqual(case['observable_comparison']['status'], 'different')
+        self.assertTrue(real_behavior_difference(case))
 class TestBehavior(unittest.TestCase):
     def test_success(self):
         spec={'command':[sys.executable,'-c','print("RESULT:"+"{input}")','{binary}'],'inputs':[0,-1]}

@@ -8,10 +8,13 @@ def real_behavior_difference(case):
     unavailable = any(word in stderr for word in
                       ('no devices', 'device offline', 'device not found', 'no device',
                        'runner missing', 'not found', 'command not found'))
+    comparison = case.get('observable_comparison')
+    observable_difference = isinstance(comparison, dict) and comparison.get('status') == 'different'
     return ((patched.get('exit_code') == 0 and original.get('return_value') is not None
              and patched.get('return_value') is not None and not unavailable
              and (original['return_value'] != patched['return_value']
-                  or original.get('stderr', '') != patched.get('stderr', '')))
+                  or original.get('stderr', '') != patched.get('stderr', '')
+                  or observable_difference))
             or (isinstance(patched.get('exit_code'), int) and patched['exit_code'] != 0
                 and patched.get('return_value') is None and not unavailable))
 
