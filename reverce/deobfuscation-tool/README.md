@@ -16,6 +16,8 @@
 
 ## D0/D1 原型运行
 
+下一版的阶段流程、增量观察图、窗口索引、D3 补采与模型调用条件见[迭代设计](docs/ITERATION_V2.md)。
+
 Python 3.8+，安装 `tomli`、`pyelftools`、`capstone`；实时采集另需 `frida` 和目标设备上的 Frida server。以下示例在 `reverce` 目录运行，详细前提见[使用说明](docs/USAGE.md)：
 
 ```powershell
