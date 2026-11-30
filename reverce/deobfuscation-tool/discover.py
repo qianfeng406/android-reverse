@@ -40,31 +40,17 @@ def to_dot(structure):
     return '\n'.join(lines) + '\n'
 
 
-def discover_stack_comparison_chain(instructions, cfg, trace, enabled=DEFAULT_RULES, binary_id=None):
-    enabled = tuple(enabled)
-    unknown = set(enabled) - set(DEFAULT_RULES)
-    if unknown:
-        raise ValueError('unknown D2 rules: ' + ', '.join(sorted(unknown)))
-    # A subset is allowed for exploration. Missing corroboration leaves the result unresolved.
-    blocks = {b['start']: b for b in cfg['blocks']}
-    ins = {b['start']: [x for x in instructions['instructions']
-                         if int(b['start'], 16) <= int(x['module_offset'], 16) < int(b['end_exclusive'], 16)]
-           for b in cfg['blocks']}
-    predecessors = defaultdict(set)
-    for b in cfg['blocks']:
-        for edge in b['successors']:
-            if edge['in_function'] and edge['kind'] in ('branch', 'fallthrough'):
-                predecessors[edge['target']].add(b['start'])
-    writes = defaultdict(set)
-    reads = defaultdict(set)
-    for start, group in ins.items():
-        for x in group:
-            op = x['mnemonic']
-            for slot in slots(x):
-                if op.startswith('str') or op.startswith('stur') or op.startswith('stp'):
-                    writes[slot].add(start)
-                elif op.startswith('ldr') or op.startswith('ldur'):
-                    reads[slot].add(start)
+def observation_counts(cfg, trace, binary_id):
+    if 'indexed_summary' in trace:
+        summary = trace['indexed_summary']
+        counts = Counter()
+        refs = defaultdict(list)
+        for edge in summary['observed']:
+            pair = (edge['source'], edge['target'])
+            counts[pair] = edge['count']
+            refs[pair] = edge['event_evidence']
+        return (Counter(summary['visits']), counts, refs,
+                defaultdict(list, summary['visit_refs']), summary['run_count'])
     visits = Counter()
     observed = Counter()
     event_refs = defaultdict(list)
@@ -91,11 +77,42 @@ def discover_stack_comparison_chain(instructions, cfg, trace, enabled=DEFAULT_RU
                 continue
             ref = 'trace:%s:%s:%s:%s' % (run['run_id'],run['thread_id'],run['invocation_id'],event['event_index'])
             visits[address] += 1
-            visit_refs[address].append(ref)
+            if len(visit_refs[address]) < 20:
+                visit_refs[address].append(ref)
             if last is not None:
                 observed[(last, address)] += 1
-                event_refs[(last,address)].append(ref)
+                if len(event_refs[(last,address)]) < 20:
+                    event_refs[(last,address)].append(ref)
             last = address
+    return visits, observed, event_refs, visit_refs, len(trace['runs'])
+
+
+def discover_stack_comparison_chain(instructions, cfg, trace, enabled=DEFAULT_RULES, binary_id=None):
+    enabled = tuple(enabled)
+    unknown = set(enabled) - set(DEFAULT_RULES)
+    if unknown:
+        raise ValueError('unknown D2 rules: ' + ', '.join(sorted(unknown)))
+    # A subset is allowed for exploration. Missing corroboration leaves the result unresolved.
+    blocks = {b['start']: b for b in cfg['blocks']}
+    ins = {b['start']: [x for x in instructions['instructions']
+                         if int(b['start'], 16) <= int(x['module_offset'], 16) < int(b['end_exclusive'], 16)]
+           for b in cfg['blocks']}
+    predecessors = defaultdict(set)
+    for b in cfg['blocks']:
+        for edge in b['successors']:
+            if edge['in_function'] and edge['kind'] in ('branch', 'fallthrough'):
+                predecessors[edge['target']].add(b['start'])
+    writes = defaultdict(set)
+    reads = defaultdict(set)
+    for start, group in ins.items():
+        for x in group:
+            op = x['mnemonic']
+            for slot in slots(x):
+                if op.startswith('str') or op.startswith('stur') or op.startswith('stp'):
+                    writes[slot].add(start)
+                elif op.startswith('ldr') or op.startswith('ldur'):
+                    reads[slot].add(start)
+    visits, observed, event_refs, visit_refs, run_count = observation_counts(cfg, trace, binary_id)
     # A common return point is a candidate, not a verdict: real loops can have high fan-in.
     hubs = sorted((x for x in blocks if 'fanin' in enabled and len(predecessors[x]) >= 2),
                   key=lambda x: (-len(predecessors[x]), -visits[x], int(x, 16)))
@@ -108,7 +125,7 @@ def discover_stack_comparison_chain(instructions, cfg, trace, enabled=DEFAULT_RU
         for slot in possible:
             writers = writes[slot] & direct
             if ('state_write' not in enabled or 'recurrence' not in enabled or len(writers) < 2
-                    or visits[hub] <= len(trace['runs'])):
+                    or visits[hub] <= run_count):
                 continue
             region = set()
             pending = [hub]
@@ -161,7 +178,7 @@ def discover_stack_comparison_chain(instructions, cfg, trace, enabled=DEFAULT_RU
                                'fan_in': len(direct), 'observed_visits': visits[hub],
                                'status': 'hypothesis', 'evidence': sorted(set(evidence)),
                                'rule_hits': ['fanin','routing','state_read','state_write']
-                                            + (['recurrence'] if 'recurrence' in enabled and visits[hub] > len(trace['runs']) else [])
+                                            + (['recurrence'] if 'recurrence' in enabled and visits[hub] > run_count else [])
                                             + (['provenance'] if 'provenance' in enabled and comparison_reads else []),
                                'counterexamples': ['routing_side_effect:' + x for x in side_effects] if 'side_effect' in enabled else []})
     candidates.sort(key=lambda c: (-len(c['state_writers']), -len(c['comparison_blocks']),
