@@ -1,5 +1,7 @@
 # 控制流反混淆工具
 
+V2 已在两个 ARM64 教学样本上通过 D0–D7 验收。运行 `python pipeline_v2.py SPEC --output DIR --collect-fixture --use-model` 可以采集、恢复、在设备上核对结果并终审。已有数据可走回放入口。脚本优先处理可判定问题，模型负责疑难诊断与最终审阅。[使用说明](docs/USAGE.md) · [开发与实测结果](docs/V2_EXECUTION.md)
+
 本目录用于开发基于静态分析与运行时 trace 的控制流反混淆工具。首个验证对象是 `demo/lesson_score` 的 ARM64 OLLVM 平坦化样本；后续通过策略扩展支持间接跳转、多分发器和混合块。
 
 当前 D0–D6 已在 `lesson_score` 样本上连通。D5/D6 的安全规划与验证设计见 [详细设计](docs/D5_D6_DESIGN.md)，设备实测见 [D5/D6 验收](docs/D5_D6_ACCEPTANCE.md)。阶段接口见 [开发文档](docs/DEVELOPMENT.md)，模型调用策略见 [模型介入设计核查](docs/MODEL_INTERVENTION_DESIGN.md)，拟议的多轮扩展与 D7 见 [动态扩展设计](docs/DYNAMIC_EXTENSION_DESIGN.md)，后续里程碑见 [开发计划](docs/ROADMAP.md)，命令和适用范围见 [使用说明](docs/USAGE.md)。原始实验脚本仍位于本机的 `../demo/`；可复现的 demo 样本已收录在 `tests/fixtures/lesson_score/`。

@@ -1,4 +1,51 @@
-# D0–D6 使用说明
+# D0–D7 使用说明
+
+## V2 完整运行
+
+从工具目录运行以下命令。Windows 主机需能运行项目 Python、ADB、SSH 和 SCP。实时夹具使用已安装 Frida 的 Kali、已授权的 Android 设备、可连接的 Frida 隧道，以及已部署的测试库和 runner。静态输入为同一 ELF 的反汇编文本。额外启用教学样本路径对照时，Python 还需安装 Unicorn 和 pyelftools。
+
+实验配置示例。文件路径相对于此 JSON。设备上的 `device_runner` 接受库路径和一个整数输入，每次调用输出一行 `RESULT: N`。采集用的 runner 另由夹具配置指定，启动后等待探针就绪。
+
+```json
+{
+  "function": "route_score",
+  "module": "libroute_fla.so",
+  "binary": "build/libroute_fla.so",
+  "disasm": "build/route_fla.disasm.txt",
+  "d1": "captures/d1.jsonl",
+  "fixture_capture": "capture-route.json",
+  "runner_spec": "runner.json",
+  "device_runner": "/data/local/tmp/route_runner",
+  "fixture_path_check": true,
+  "quality_targets": {"max_reachable_state_slot_writes": 0}
+}
+```
+
+`runner.json` 在设备模式下可写为 `{"inputs":[0,1,-5,127],"timeout":15}`。填入实验所需的全部输入。修复副本与原件均以哈希命名上传，驱动器核对设备端字节。需要核对 runner 实测副作用时，增加 `observable_fields` 并由 runner 输出相应字段。[夹具配置示例](tasks/fixture_capture.example.json) · [采集限制与定点用法](tasks/V2_CAPTURE.md) · [质检门槛](tasks/V2_GATES.md)
+
+```powershell
+python pipeline_v2.py experiment.json --output work/run-01 --collect-fixture --use-model
+python cli.py stage --from-stage 7 --output work/run-01
+```
+
+第一条命令在 D0 固定输入后采集 D1，D2 根据图索引发出 D3 计划，再用新调用采值。D4 推导后继，D5 生成补丁计划，D6 核对副本及行为，D7 审阅冻结候选。第二条命令只核对交付产物和审阅绑定关系。进程返回 0 表示达成交付条件，返回 2 时查看 `attempt.json` 的最后一条事件及对应的反馈或质检报告。
+
+**接入自己的采集环境**时可提供已有 D1，在第一条命令结束后取 `compiled_probe_plan.json`。按相同模块、函数和计划采集 D3，再执行第二条。需要脚本诊断或在线终审的运行加 `--use-model`。
+
+```powershell
+python pipeline_v2.py experiment.json --output work/run-02
+python pipeline_v2.py experiment.json --output work/run-02 --d3 captures/d3.jsonl --use-model
+```
+
+| 要检查的内容 | 查看或执行 |
+| --- | --- |
+| 冻结的 D1 版本、完整调用数、图与首次新增边 | `indexed_trace.json`、`graph_summary.json`；按地址或事件序号查询见[索引接口](tasks/V2_INDEX.md) |
+| 某个条件是否已有同次调用的值与路径 | `probe_reuse.py`，按来源、位点、角色和字段查询 |
+| 哪些后继有证据，哪些还需补采 | `transition_rules.json`、`unresolved_rules.json`、`v2_issue_feedback.json`（出现问题时生成） |
+| 实际改动、原件和副本的可观察差异 | `patch_plan.json`、`repaired.so`、`verification_report.json`，可选 `v2_path_check.json` |
+| 最终状态、模型来源与花费 | `v2_quality_report.json` 中的 `status` 和 `model`，历次调度见 `attempt.json` |
+
+同一配置和目录可续跑。正常续跑使用已封存的 D1 版本，`--verify-shard` 额外逐字节校验分片。已有有效 D3 产物时可直接续做后续阶段。更换二进制或实验契约时选新目录。启用教学夹具时，D3 缺证可由调度器另开一轮补采，默认最多一次，可用 `--max-recollections 0..3` 调整。每轮证据单独归档。新增执行语义须经过实现和回归才可参与证明。
 
 ## 当前工具能做什么
 

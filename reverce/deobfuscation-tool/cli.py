@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import json
 import re
+import sqlite3
 import sys
 import tomli
 from static_export import export
@@ -129,6 +130,8 @@ def main():
     a = sub.add_parser('import-capture'); a.add_argument('--binary', required=True); a.add_argument('--module', required=True); a.add_argument('--capture', required=True); a.add_argument('--output', required=True); a.add_argument('--merge', action='store_true')
     a = sub.add_parser('replay'); a.add_argument('--request', required=True); a.add_argument('--saved', required=True); a.add_argument('--output', required=True)
     a = sub.add_parser('discover'); a.add_argument('--output', required=True); a.add_argument('--rules', default=','.join(DEFAULT_RULES)); a.add_argument('--strategy', default='stack_comparison_chain_v1'); a.add_argument('--use-model', action='store_true'); a.add_argument('--model-timeout', type=int, default=120); add_policy_args(a)
+    a.add_argument('--trace-index'); a.add_argument('--module', help='module identity used when indexing the capture')
+    a.add_argument('--trace-version', type=int, help='read the sealed graph at this version')
     a = sub.add_parser('plan-probes'); a.add_argument('--output', required=True); add_policy_args(a, timeout=True)
     a = sub.add_parser('import-probes'); a.add_argument('--capture', required=True); a.add_argument('--output', required=True)
     a = sub.add_parser('infer'); a.add_argument('--output', required=True); add_policy_args(a, timeout=True)
@@ -174,7 +177,17 @@ def main():
         manifest = read(out, 'binary_manifest'); bid = manifest['binary_id']
         instruction = read(out, 'instruction_table', bid)['data']
         cfg = read(out, 'static_cfg', bid)['data']
-        trace = read(out, 'raw_trace', bid)['data']
+        if args.trace_index:
+            from index_trace import d2_summary
+            summary = d2_summary(args.trace_index, args.module or manifest['data']['filename'], cfg['blocks'], bid,
+                                 version=args.trace_version)
+            if not summary['run_count']:
+                raise ValueError('D1 index contains no complete invocation')
+            trace = {'indexed_summary': summary}
+        elif args.trace_version is not None:
+            raise ValueError('--trace-version requires --trace-index')
+        else:
+            trace = read(out, 'raw_trace', bid)['data']
         rules = tuple(x.strip() for x in args.rules.split(',') if x.strip())
         if instruction['function'] != cfg['function'] or instruction['source_sha256'] != cfg['source_sha256']:
             raise ValueError('static instruction/CFG source mismatch')
@@ -236,6 +249,11 @@ def main():
         structure = read(out, 'structure_candidates', bid)['data']
         cfg = read(out, 'static_cfg', bid)['data']
         observations = normalize_probe_capture(args.capture, bid, plan, structure, cfg)
+        if not observations['records']:
+            from v2_quality import write_report
+            write_report(out/'probe_capture_gap.json', {
+                'binary_id':bid, 'plan_id':plan['plan_id'], 'sha256':observations['capture_source']['sha256'],
+                'calls':len(observations['capture_ids']), 'diagnostics':observations['diagnostics'][:8]})
         write(out, 'transition_observations', bid, observations)
     elif args.command == 'infer':
         bid = read(out, 'binary_manifest')['binary_id']
@@ -319,10 +337,38 @@ def main():
         review_blocker(6, {'instruction_table':instruction,'static_cfg':cfg,'structure_candidates':structure,
                            'patch_plan':plan,'verification_report':report}, out, bid, args, config)
     elif args.command == 'stage':
-        if args.from_stage not in range(0, 7): raise ValueError('stage must be 0 through 6')
+        if args.from_stage not in range(0, 8): raise ValueError('stage must be 0 through 7')
+        if args.from_stage == 7:
+            from v2_quality import build_quality, read_json
+            from v2_review import validate_final
+            final = read_json(out/'v2_quality_report.json')
+            targets = read_json(out/'quality_targets.json') if (out/'quality_targets.json').is_file() else final['quality_targets']
+            current, request = build_quality(out, None, targets)
+            model = final.get('model',{})
+            if (not request or final.get('status') != 'deliverable'
+                    or current['candidate_id'] != final.get('candidate_id')
+                    or model.get('status') != 'proposed' or model.get('request') != request):
+                raise ValueError('D7 review missing or no longer matches current evidence')
+            validate_final(request,model['proposal'])
+            if model['proposal']['disposition'] != 'ready':
+                raise ValueError('D7 review requires more work')
+            print('stage 7 inputs validated')
+            return
         required = {0:['binary_manifest'], 1:['binary_manifest','instruction_table','static_cfg','raw_trace'], 2:['structure_candidates','probe_plan'], 3:['compiled_probe_plan','transition_observations'], 4:['transition_rules','unresolved_rules'], 5:['patch_plan'], 6:['verification_report']}
         manifest = read(out, 'binary_manifest'); bid = manifest['binary_id']
-        artifacts = {name:read(out, name, bid) for name in required[args.from_stage]}
+        names = required[args.from_stage]
+        if args.from_stage == 1 and (out/'indexed_trace.json').is_file():
+            from index_trace import d2_summary, verify_receipt
+            handoff = json.loads((out/'indexed_trace.json').read_text(encoding='utf-8'))
+            if handoff.get('binary_id') != bid:
+                raise ValueError('D1 snapshot binary mismatch')
+            verify_receipt(out/'trace.sqlite',handoff)
+            blocks = read(out, 'static_cfg', bid)['data']['blocks']
+            snap = d2_summary(out/'trace.sqlite', handoff['module'], blocks, bid, version=handoff['version'])
+            if not snap['run_count'] or artifact_digest(snap) != handoff['summary_sha256']:
+                raise ValueError('D1 snapshot incomplete or changed')
+            names = [name for name in names if name != 'raw_trace']
+        artifacts = {name:read(out, name, bid) for name in names}
         if args.from_stage == 2:
             if artifacts['structure_candidates']['data']['selected_candidate'] != artifacts['probe_plan']['data']['candidate_hub']:
                 raise ValueError('D2 candidate/probe plan mismatch')
@@ -377,5 +423,5 @@ def main():
 
 if __name__ == '__main__':
     try: main()
-    except (ValueError, OSError, json.JSONDecodeError) as exc:
+    except (ValueError, OSError, sqlite3.Error, json.JSONDecodeError) as exc:
         print('error: %s' % exc, file=sys.stderr); sys.exit(1)
