@@ -1,0 +1,11 @@
+{
+  "fixture": "route_score",
+  "binary": "path/to/libroute_fla.so",
+  "adb_runner": "/data/local/tmp/route_trace_runner",
+  "ssh_host": "kali@fixture-host",
+  "frida_device": "127.0.0.1:28413",
+  "pythonpath": "/path/to/frida-python",
+  "timeout": 90,
+  "ready_timeout": 25,
+  "offset": false
+}

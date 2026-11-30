@@ -9,6 +9,9 @@ def normalize(path, binary_id, module):
     for line_no, line in enumerate(Path(path).read_text(encoding='utf-8').splitlines(), 1):
         x = json.loads(line); kind = x.get('type')
         if kind == 'error': raise ValueError('collector error at line %d: %s' % (line_no, x.get('reason')))
+        if kind in ('boundary', 'truncated', 'lost'):
+            raise ValueError('capture contains V2 %s at line %d; use index_trace.py ingest to preserve capture boundaries'
+                             % (kind, line_no))
         key = (x.get('run_id'), x.get('thread_id'), x.get('invocation_id'))
         if any(v is None for v in key): raise ValueError('missing invocation identity at line %d' % line_no)
         if kind == 'enter':

@@ -1,4 +1,5 @@
 import hashlib, json, re
+from bisect import bisect_left, bisect_right
 from pathlib import Path
 
 def digest(x):
@@ -82,35 +83,61 @@ def valid_value(v):
     h=v.get('hex')
     return isinstance(h,str) and bool(re.fullmatch(r'0x[0-9a-fA-F]{%d}' % (v['width']//4),h))
 
-def normalize_probe_capture(path,binary_id,plan,structure,cfg):
-    capture_path=Path(path); raw=capture_path.read_bytes()
-    events=[json.loads(line) for line in raw.decode('utf-8').splitlines() if line.strip()]
+def normalize_probe_capture(path,binary_id,plan,structure,cfg,*,max_bytes=64*1024*1024):
+    capture_path=Path(path); source_hash=hashlib.sha256()
     groups={}; unpaired=[]; diagnostics=[]; records=[]; router_observations=[]
     if plan.get('binary_id') != binary_id: raise ValueError('plan binary_id mismatch')
     if plan.get('structure_id') != selected_structure_id(structure, binary_id): raise ValueError('plan/D2 structure mismatch')
-    if any(e.get('plan_id') != plan['plan_id'] for e in events): raise ValueError('capture plan_id missing or mismatched')
-    for e in events:
-        key=(e.get('run_id'),e.get('thread_id'),e.get('invocation_id'))
-        if None in key: unpaired.append(e); continue
-        groups.setdefault(key,[]).append(e)
+    consumed=0
+    with capture_path.open('rb') as stream:
+        for line in iter(lambda: stream.readline(min(1024*1024+1,max_bytes-consumed+1)), b''):
+            consumed+=len(line)
+            if consumed>max_bytes: raise ValueError('probe capture exceeds import byte limit')
+            if len(line)>1024*1024: raise ValueError('probe capture record exceeds import line limit')
+            source_hash.update(line)
+            if not line.strip(): continue
+            event=json.loads(line)
+            if event.get('plan_id') != plan['plan_id']: raise ValueError('capture plan_id missing or mismatched')
+            if event.get('type') not in ('enter','leave','block','probe','call','error','boundary','truncated','lost'):
+                raise ValueError('unknown probe capture event')
+            key=(event.get('run_id'),event.get('thread_id'),event.get('invocation_id'))
+            if not isinstance(key[0],str) or any(type(v) is not int for v in key[1:]):
+                raise ValueError('probe capture event missing invocation identity')
+            groups.setdefault(key,[]).append(event)
     c=next(c for c in structure['candidates'] if c['hub']==structure['selected_candidate'])
     routing=set(c['dispatcher_blocks']); entries=set(c['execution_entries']); sources={s['source_block']:s for s in plan['sources']}
     for key, es in groups.items():
         indices=[e.get('event_index') for e in es]
-        if any(not isinstance(i,int) for i in indices) or len(set(indices)) != len(indices): raise ValueError('missing or duplicate event_index')
-        es.sort(key=lambda e:e['event_index']); gaps=indices and sorted(indices) != list(range(1,max(indices)+1))
+        if any(type(i) is not int or i<=0 for i in indices) or len(set(indices)) != len(indices): raise ValueError('missing or duplicate event_index')
+        es.sort(key=lambda e:e['event_index']); gaps=any(e['event_index']!=i for i,e in enumerate(es,1))
         if gaps: diagnostics.append({'capture_id':list(key),'reason':'event_index_gap'})
         ended=any(e['type']=='leave' for e in es)
         boundaries=[e['type'] for e in es if e['type'] in ('enter','leave')]
         invalid_boundary=boundaries != ['enter','leave'] or es[0]['type'] != 'enter' or es[-1]['type'] != 'leave'
         errors=[e for e in es if e['type']=='error']
+        losses=[e for e in es if e['type'] in ('truncated','lost')]
         if invalid_boundary: diagnostics.append({'capture_id':list(key),'reason':'invalid_invocation_boundary'})
         for e in errors: diagnostics.append({'capture_id':list(key),'reason':e.get('reason','capture_error'),'event_index':e['event_index']})
+        for e in losses:
+            diagnostics.append({'capture_id':list(key),'reason':e.get('reason',e['type']),
+                                'event_index':e['event_index'],'last_reliable_event_index':e.get('last_reliable_event_index')})
         blocks=[e for e in es if e['type']=='block']; counts={}
+        probe_occurrences={}; reads=[]; read_indices=[]; boundaries=[]
+        probe_specs={(p['site'],p['role'],p['source_block']):p for p in plan['probes']}
         for e in es:
-            if e['type'] == 'probe' and not any(p['site']==e.get('site') and p['role']==e.get('role') and p['source_block']==e.get('source_block') for p in plan['probes']):
-                raise ValueError('probe does not match plan')
-        module=next((e.get('module') for e in es if e['type']=='enter'), None)
+            if e['type'] in ('call','error','boundary','truncated','lost'):
+                boundaries.append(e['event_index'])
+            if e['type'] == 'probe':
+                spec=probe_specs.get((e.get('site'),e.get('role'),e.get('source_block')))
+                if not spec or e.get('phase',spec['phase'])!=spec['phase']:
+                    raise ValueError('probe does not match plan')
+                if e['role']=='dispatcher_read':
+                    reads.append(e); read_indices.append(e['event_index'])
+                else:
+                    probe_occurrences.setdefault((e.get('source_block'),e.get('source_ordinal')),[]).append(e)
+        entry_event=next((e for e in es if e['type']=='enter'), {})
+        module=entry_event.get('module')
+        window_sources=entry_event.get('window_sources')
         first_target=True; paired_events=set()
         for n,b in enumerate(blocks):
             addr=b.get('start',{}); source=addr.get('module_offset')
@@ -118,11 +145,11 @@ def normalize_probe_capture(path,binary_id,plan,structure,cfg):
             if source not in sources and first_target and source is not None:
                 source=next((x['source_block'] for x in plan['sources'] if x.get('entry') and int(x['source_block'],16)<=int(source,16)<int(x['end_exclusive'],16)),source)
             first_target=False
-            if source not in sources: continue
+            if source not in sources or (window_sources is not None and source not in window_sources): continue
             s=sources[source]; counts[source]=counts.get(source,0)+1; ordinal=counts[source]
             next_index=blocks[n+1]['event_index'] if n+1 < len(blocks) else es[-1]['event_index']
-            found=[e for e in es if e['type']=='probe' and e.get('source_block')==source
-                   and e.get('source_ordinal')==ordinal and b['event_index'] < e['event_index'] < next_index]
+            found=[e for e in probe_occurrences.get((source,ordinal),())
+                   if b['event_index'] < e['event_index'] < next_index]
             paired_events.update(e['event_index'] for e in found)
             def ref(e): return '%s:%s:%s:%s:%s' % (e['type'],*key,e.get('event_index'))
             def one(role): return [e for e in found if e.get('role')==role]
@@ -132,16 +159,22 @@ def normalize_probe_capture(path,binary_id,plan,structure,cfg):
             if s['decision_site'] and len(d)==1:
                 spec=next(p for p in plan['probes'] if p['role']=='decision' and p['site']==s['decision_site'])
                 if any(r not in d[0].get('values',{}) for r in spec['registers']): missing.append('decision_values')
+                if len(w)==1 and d[0]['event_index']>=w[0]['event_index']: missing.append('decision_after_state_write')
             if gaps: missing.append('event_index_gap')
             if invalid_boundary: missing.append('invalid_invocation_boundary')
+            if not module: missing.append('capture_module')
             if errors: missing.append('capture_error')
+            if losses: missing.append('capture_truncated')
             if not ended: missing.append('invocation_end')
             if not any(e['type']=='enter' for e in es): missing.append('invocation_start')
             value=w[0].get('values',{}).get(s['register']) if len(w)==1 else None
-            if not valid_value(value) and 'state_write_probe' not in missing: missing.append('state_write_value')
-            if s['decision_site'] and len(d)==1 and any(not valid_value(v) for v in d[0].get('values',{}).values()): missing.append('invalid_decision_value')
+            if len(w)==1 and (not valid_value(value) or value['width']!=s['width']): missing.append('state_write_value')
+            if s['decision_site'] and len(d)==1 and any(
+                    not valid_value(v) or v['width']!=(32 if r.startswith('w') else 64)
+                    for r,v in d[0].get('values',{}).items()): missing.append('invalid_decision_value')
             path=[]; target=None; status='unresolved'; immediate=None
-            for nxt in blocks[n+1:]:
+            for block_index in range(n+1,len(blocks)):
+                nxt=blocks[block_index]
                 a=nxt.get('start',{}); off=a.get('module_offset')
                 if immediate is None: immediate=off
                 if a.get('binary_id',binary_id)!=binary_id or (module and a.get('module')!=module): status='foreign_module'; break
@@ -151,20 +184,21 @@ def normalize_probe_capture(path,binary_id,plan,structure,cfg):
             dispatch_reads=[]
             if target is not None:
                 target_index=nxt.get('event_index', 0)
-                if any(e['type'] in ('call','error') and b.get('event_index',0) < e.get('event_index',0) < target_index for e in es):
+                if bisect_right(boundaries,b['event_index']) < bisect_left(boundaries,target_index):
                     target=None; status='unresolved'; missing.append('unsupported_call_or_error')
                 else:
+                    first_read=bisect_right(read_indices,w[0]['event_index'] if len(w)==1 else b['event_index'])
+                    last_read=bisect_left(read_indices,target_index)
                     dispatch_reads=[{'event_ref':ref(e),'site':e['site'],'value':e.get('values',{}).get(s['location'])}
-                                    for e in es if e['type']=='probe' and e.get('role')=='dispatcher_read'
-                                    and (w[0]['event_index'] if len(w)==1 else b['event_index']) < e['event_index'] < target_index]
+                                    for e in reads[first_read:last_read]]
             if target is None: missing.append('eventual_target')
             ambiguous=len(w)>1 or len(d)>1
             decision={'site':s['decision_site'],'phase':'before','values':d[0].get('values',{}) if len(d)==1 else {}} if s['decision_site'] else None
             records.append({'id':'%s/%s/%s/%s/%s'%(*key,source,ordinal),'origin':{'source_block':source,'source_ordinal':ordinal,'block_event_ref':ref(b)},'decision':decision,'transfer':{'kind':'state_write','site':s['transfer_site'],'location':s['location'],'value':value},'route':{'immediate_successor':immediate,'eventual_target':target,'path_refs':path,'target_status':status,'dispatch_reads':dispatch_reads},'quality':{'complete':not missing and not ambiguous,'missing':missing,'ambiguous':ambiguous},'evidence':[ref(b)]+[ref(e) for e in found]+['insn:'+s['transfer_site']]})
-        router_observations.extend(e for e in es if e['type']=='probe' and e.get('role')=='dispatcher_read')
+        router_observations.extend(reads)
         unpaired.extend(e for e in es if e['type']=='probe' and e.get('role') != 'dispatcher_read' and e['event_index'] not in paired_events)
     return {'function':plan['function'],'structure_id':plan['structure_id'],'plan_id':plan['plan_id'],
             'strategy':plan.get('strategy','stack_slot_v1'),'capture_ids':[list(k) for k in groups],
-            'capture_source':{'path':str(capture_path),'sha256':hashlib.sha256(raw).hexdigest()},
+            'capture_source':{'path':str(capture_path),'sha256':source_hash.hexdigest()},
             'records':records,'router_observations':router_observations,'unpaired_events':unpaired,
             'diagnostics':diagnostics,'plan_unsupported':plan['unsupported']}
